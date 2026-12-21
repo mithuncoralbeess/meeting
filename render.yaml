@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: meetgov
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_SECRET
+        generateValue: true
+      # If you upgrade to Render Starter and attach a Persistent Disk mounted at /var/data,
+      # uncomment the DATA_DIR env var below so both meetgov.db and uploads/ persist:
+      # - key: DATA_DIR
+      #   value: /var/data
