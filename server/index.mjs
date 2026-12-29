@@ -4,8 +4,9 @@ import cors from 'cors';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { db, hashPassword, initSchema, UPLOADS_DIR } from './db.mjs';
+import { db, hashPassword, initSchema, UPLOADS_DIR, verifyPassword } from './db.mjs';
 import {
   clearSessionCookie,
   parseCookies,
@@ -16,9 +17,16 @@ import {
 import {
   buildIcsCalendar,
   buildMinutesHtml,
+  canUserAccessAction,
   canUserAccessMeeting,
   computeNextOccurrenceIso,
   getMeetingParticipantIds,
+  getVisibleDepartmentsFor,
+  getVisibleUsersFor,
+  isAnyDepartmentHead,
+  isDepartmentHeadOf,
+  isExecutiveRole,
+  isSuperAdmin,
 } from './meetings_extra.mjs';
 import { analyzeRecordingTranscript } from './ai_summary.mjs';
 import { buildActionsCsv, buildKpisCsv, computeQuarterlyTrends } from './analytics.mjs';
@@ -37,6 +45,7 @@ import {
   uid,
 } from './workflow.mjs';
 import { generateWeeklySundayDigest, runDailySweep, startSchedulers } from './scheduler.mjs';
+import { sendMeetingWhatsAppInvites } from './whatsapp.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,24 +55,134 @@ startSchedulers();
 
 const app = express();
 const PORT = process.env.PORT || 4000;
+const IS_PROD = process.env.NODE_ENV === 'production';
 
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '5mb' }));
-app.use('/uploads', express.static(UPLOADS_DIR));
+
+// Security headers (preserving camera, mic, and screen share for WebRTC calls)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self)');
+  if (IS_PROD) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
+// Strict CORS allowlist (same-origin by default + local dev + optional ALLOWED_ORIGINS env var)
+const extraAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const allowedOrigins = new Set([
+  'http://localhost:4000',
+  'http://127.0.0.1:4000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  ...extraAllowedOrigins,
+]);
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin || allowedOrigins.has(origin)) return cb(null, true);
+      return cb(null, false);
+    },
+    credentials: true,
+  })
+);
+
+// Built-in gzip compression for text/JSON/JS/CSS responses >= 1 KB (zero extra dependencies)
+const COMPRESSIBLE_RE = /^(text\/|application\/(json|javascript|xml|svg\+xml))/i;
+app.use((req, res, next) => {
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (!accept.includes('gzip') || req.method === 'HEAD') return next();
+  const origSend = res.send.bind(res);
+  res.send = (body) => {
+    const contentType = String(res.getHeader('Content-Type') || '');
+    const alreadyEncoded = res.getHeader('Content-Encoding');
+    if (alreadyEncoded || body === undefined || body === null) return origSend(body);
+    const isStringOrBuf = typeof body === 'string' || Buffer.isBuffer(body);
+    if (!isStringOrBuf) return origSend(body);
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+    if (buf.length < 1024 || !COMPRESSIBLE_RE.test(contentType)) return origSend(body);
+    const gz = zlib.gzipSync(buf, { level: 6 });
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.removeHeader('Content-Length');
+    return origSend(gz);
+  };
+  next();
+});
+
+// Lightweight in-memory sliding-window rate limiter (auth brute-force + API flood protection)
+const rateBuckets = new Map();
+function makeRateLimiter({ windowMs, max, keyPrefix, message }) {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    bucket.count += 1;
+    if (bucket.count > max) {
+      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+      return res.status(429).json({ error: message || 'Too many requests. Please slow down and try again.' });
+    }
+    return next();
+  };
+}
+const authRateLimit = makeRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  keyPrefix: 'auth',
+  message: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+});
+const apiRateLimit = makeRateLimiter({
+  windowMs: 60 * 1000,
+  max: 300,
+  keyPrefix: 'api',
+});
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateBuckets.entries()) {
+    if (now > v.resetAt) rateBuckets.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
+
+app.use('/api', apiRateLimit);
+app.use(express.json({ limit: '1mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
+const BLOCKED_UPLOAD_EXTS = new Set([
+  '.html', '.htm', '.xhtml', '.svg', '.js', '.mjs', '.cjs', '.php', '.exe', '.bat', '.cmd', '.ps1', '.sh', '.msi', '.vbs', '.scr',
+]);
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
   filename: (_req, file, cb) => {
-    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
     cb(null, `${Date.now()}-${safeName}`);
   },
 });
-const upload = multer({ storage, limits: { fileSize: 250 * 1024 * 1024 } });
+const upload = multer({
+  storage,
+  limits: { fileSize: 250 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (BLOCKED_UPLOAD_EXTS.has(ext)) {
+      return cb(new Error(`File type "${ext}" is blocked for security reasons.`));
+    }
+    cb(null, true);
+  },
+});
 
 // Authenticated user middleware using HMAC-signed HttpOnly session cookie
 app.use((req, _res, next) => {
@@ -72,7 +191,7 @@ app.use((req, _res, next) => {
   let user = null;
   if (cookieUserId) {
     user = db.prepare(`
-      SELECT u.id, u.name, u.email, u.title, u.org_role, u.department_id, u.manager_id, u.avatar_color, u.avatar_url,
+      SELECT u.id, u.name, u.email, u.title, u.org_role, u.department_id, u.manager_id, u.avatar_color, u.avatar_url, u.phone,
              d.name AS department_name, d.code AS department_code
       FROM users u
       LEFT JOIN departments d ON d.id = u.department_id
@@ -89,6 +208,96 @@ function requireAuth(req, res, next) {
   }
   next();
 }
+
+function requireSuperAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  if (!isSuperAdmin(req.user)) {
+    return res.status(403).json({ error: 'Only the GM (Superadmin) can manage departments, users, or workspace settings.' });
+  }
+  next();
+}
+
+function requireExecutive(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  if (!isExecutiveRole(req.user)) {
+    return res.status(403).json({ error: 'Only Management / Coordinators can perform this action.' });
+  }
+  next();
+}
+
+function requireMeetingAccess(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
+  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+  const participantIds = getMeetingParticipantIds(m.id);
+  if (!canUserAccessMeeting(req.user, m, participantIds)) {
+    return res.status(403).json({ error: 'You do not have access to this department’s meeting.' });
+  }
+  req.meeting = m;
+  req.meetingParticipantIds = participantIds;
+  next();
+}
+
+function requireActionAccess(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  const action = getEnrichedActionById(req.params.id);
+  if (!action) return res.status(404).json({ error: 'Action point not found' });
+  if (!canUserAccessAction(req.user, action)) {
+    return res.status(403).json({ error: 'This task is private to the assigned employee and their department head.' });
+  }
+  req.actionItem = action;
+  next();
+}
+
+function canAssignToOwner(user, ownerId) {
+  if (!user || !ownerId) return false;
+  if (isExecutiveRole(user)) return true;
+  if (ownerId === user.id) return true;
+  const owner = db.prepare('SELECT id, department_id FROM users WHERE id = ?').get(ownerId);
+  if (!owner || !owner.department_id) return false;
+  return isDepartmentHeadOf(user, owner.department_id);
+}
+
+// Authenticated & department-isolated file serving for recordings & evidence
+app.get('/uploads/:filename', requireAuth, (req, res) => {
+  const filename = path.basename(req.params.filename);
+  const absPath = path.join(UPLOADS_DIR, filename);
+  if (!fs.existsSync(absPath)) {
+    return res.status(404).json({ error: 'File not found' });
+  }
+  const relPath = `/uploads/${filename}`;
+  const rec = db.prepare('SELECT meeting_id FROM meeting_recordings WHERE file_path = ?').get(relPath);
+  if (rec) {
+    const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(rec.meeting_id);
+    if (!m || !canUserAccessMeeting(req.user, m)) {
+      return res.status(403).json({ error: 'You do not have access to this recording.' });
+    }
+    return res.sendFile(absPath);
+  }
+  const ev = db.prepare('SELECT action_id FROM completion_evidence WHERE url_or_path = ?').get(relPath);
+  if (ev) {
+    const action = getEnrichedActionById(ev.action_id);
+    if (!action || !canUserAccessAction(req.user, action)) {
+      return res.status(403).json({ error: 'You do not have access to this evidence file.' });
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename.replace(/"/g, '')}"`);
+    return res.sendFile(absPath);
+  }
+  if (!isExecutiveRole(req.user)) {
+    return res.status(403).json({ error: 'Access denied' });
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.sendFile(absPath);
+});
 
 function getTurnIceServers() {
   const s = getSettings();
@@ -172,7 +381,7 @@ app.post('/api/setup', (req, res) => {
   res.status(201).json({ user_id: userId });
 });
 
-app.post('/api/departments', requireAuth, (req, res) => {
+app.post('/api/departments', requireSuperAdmin, (req, res) => {
   const { name, code } = req.body || {};
   if (!name?.trim()) return res.status(400).json({ error: 'Department name is required.' });
   const id = uid('dept');
@@ -189,13 +398,43 @@ app.post('/api/departments', requireAuth, (req, res) => {
   }
 });
 
-app.delete('/api/departments/:id', requireAuth, (req, res) => {
+app.patch('/api/departments/:id', requireSuperAdmin, (req, res) => {
+  const existing = db.prepare('SELECT * FROM departments WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Department not found.' });
+  const { name, code, hod_user_id } = req.body || {};
+  const nextName = name !== undefined ? name.trim() : existing.name;
+  const nextCode =
+    code !== undefined
+      ? (code.trim() || nextName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6)).toUpperCase()
+      : existing.code;
+  const nextHod = hod_user_id !== undefined ? hod_user_id || null : existing.hod_user_id;
+
+  if (!nextName) return res.status(400).json({ error: 'Department name is required.' });
+  if (nextHod) {
+    const hodUser = db.prepare('SELECT id FROM users WHERE id = ?').get(nextHod);
+    if (!hodUser) return res.status(400).json({ error: 'Selected department head not found.' });
+  }
+
+  try {
+    db.prepare('UPDATE departments SET name = ?, code = ?, hod_user_id = ? WHERE id = ?').run(
+      nextName,
+      nextCode,
+      nextHod,
+      req.params.id
+    );
+    res.json({ id: req.params.id, name: nextName, code: nextCode, hod_user_id: nextHod });
+  } catch {
+    res.status(400).json({ error: 'Department code already exists. Choose a unique code.' });
+  }
+});
+
+app.delete('/api/departments/:id', requireSuperAdmin, (req, res) => {
   db.prepare('DELETE FROM departments WHERE id = ?').run(req.params.id);
   res.json({ ok: true });
 });
 
-app.post('/api/users', requireAuth, (req, res) => {
-  const { name, email, password = 'changeme123', title, org_role = 'Member', department_id, manager_id } =
+app.post('/api/users', requireSuperAdmin, (req, res) => {
+  const { name, email, password = 'changeme123', title, org_role = 'Member', department_id, manager_id, phone = '' } =
     req.body || {};
   if (!name?.trim() || !email?.trim()) {
     return res.status(400).json({ error: 'Name and email are required.' });
@@ -204,10 +443,11 @@ app.post('/api/users', requireAuth, (req, res) => {
   const color = palette[Math.floor(Math.random() * palette.length)];
   const id = uid('u');
   const validRole = ['Board', 'GM', 'Coordinator', 'HOD', 'Member'].includes(org_role) ? org_role : 'Member';
+  const deptId = department_id || null;
   try {
     db.prepare(`
-      INSERT INTO users (id, name, email, password_hash, title, org_role, department_id, manager_id, avatar_color)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO users (id, name, email, password_hash, title, org_role, department_id, manager_id, avatar_color, phone)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       name.trim(),
@@ -215,24 +455,106 @@ app.post('/api/users', requireAuth, (req, res) => {
       hashPassword(password),
       title?.trim() || validRole,
       validRole,
-      department_id || null,
+      deptId,
       manager_id || null,
-      color
+      color,
+      String(phone || '').trim()
     );
+    if (validRole === 'HOD' && deptId) {
+      db.prepare('UPDATE departments SET hod_user_id = ? WHERE id = ?').run(id, deptId);
+    }
     res.status(201).json({ id });
   } catch {
     res.status(400).json({ error: 'A user with this email already exists.' });
   }
 });
 
-app.delete('/api/users/:id', requireAuth, (req, res) => {
+app.patch('/api/users/:id', requireSuperAdmin, (req, res) => {
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'User not found.' });
+  const { name, email, title, org_role, department_id, manager_id, password, phone } = req.body || {};
+  const nextName = name !== undefined ? name.trim() : existing.name;
+  const nextEmail = email !== undefined ? email.trim().toLowerCase() : existing.email;
+  if (!nextName || !nextEmail) {
+    return res.status(400).json({ error: 'Name and email are required.' });
+  }
+  const nextRole =
+    org_role !== undefined && ['Board', 'GM', 'Coordinator', 'HOD', 'Member'].includes(org_role)
+      ? org_role
+      : existing.org_role;
+  const nextTitle = title !== undefined ? title.trim() || nextRole : existing.title;
+  const nextDept = department_id !== undefined ? department_id || null : existing.department_id;
+  const nextManager = manager_id !== undefined ? (manager_id === existing.id ? null : manager_id || null) : existing.manager_id;
+  const nextPhone = phone !== undefined ? String(phone || '').trim() : existing.phone || '';
+
+  try {
+    if (password && password.trim()) {
+      db.prepare(`
+        UPDATE users
+        SET name = ?, email = ?, title = ?, org_role = ?, department_id = ?, manager_id = ?, phone = ?, password_hash = ?
+        WHERE id = ?
+      `).run(nextName, nextEmail, nextTitle, nextRole, nextDept, nextManager, nextPhone, hashPassword(password.trim()), existing.id);
+    } else {
+      db.prepare(`
+        UPDATE users
+        SET name = ?, email = ?, title = ?, org_role = ?, department_id = ?, manager_id = ?, phone = ?
+        WHERE id = ?
+      `).run(nextName, nextEmail, nextTitle, nextRole, nextDept, nextManager, nextPhone, existing.id);
+    }
+
+    // Keep department head links consistent
+    if (existing.department_id && (existing.department_id !== nextDept || nextRole !== 'HOD')) {
+      db.prepare('UPDATE departments SET hod_user_id = NULL WHERE id = ? AND hod_user_id = ?').run(
+        existing.department_id,
+        existing.id
+      );
+    }
+    if (nextRole === 'HOD' && nextDept) {
+      db.prepare('UPDATE departments SET hod_user_id = ? WHERE id = ?').run(existing.id, nextDept);
+    }
+    res.json({ id: existing.id });
+  } catch {
+    res.status(400).json({ error: 'A user with this email already exists.' });
+  }
+});
+
+app.delete('/api/users/:id', requireSuperAdmin, (req, res) => {
+  const targetId = req.params.id;
+  if (targetId === req.user.id) {
+    return res.status(400).json({ error: 'You cannot delete your own GM (Superadmin) account.' });
+  }
+  const target = db.prepare('SELECT id, name, org_role FROM users WHERE id = ?').get(targetId);
+  if (!target) return res.status(404).json({ error: 'User not found.' });
+
   const total = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
   if (total <= 1) return res.status(400).json({ error: 'Cannot delete the only user in the workspace.' });
-  const assignedCount = db.prepare('SELECT COUNT(*) AS cnt FROM action_points WHERE owner_id = ?').get(req.params.id).cnt;
-  if (assignedCount > 0) {
-    return res.status(400).json({ error: 'Reassign or delete this user’s action points before removing them.' });
+
+  // Safely reassign any required ownership/author references to the GM performing the removal
+  const reassignTo = req.user.id;
+  db.exec('BEGIN');
+  try {
+    db.prepare('UPDATE departments SET hod_user_id = NULL WHERE hod_user_id = ?').run(targetId);
+    db.prepare('UPDATE users SET manager_id = NULL WHERE manager_id = ?').run(targetId);
+    db.prepare('UPDATE meetings SET host_id = ? WHERE host_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE meetings SET coordinator_id = ? WHERE coordinator_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE meeting_notes SET author_id = ? WHERE author_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE meeting_recordings SET recorded_by_id = ? WHERE recorded_by_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE action_points SET owner_id = ? WHERE owner_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE action_points SET coordinator_id = ? WHERE coordinator_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE action_points SET chair_id = NULL WHERE chair_id = ?').run(targetId);
+    db.prepare('UPDATE action_points SET closed_by_id = NULL WHERE closed_by_id = ?').run(targetId);
+    db.prepare('UPDATE action_points SET cancelled_by_id = NULL WHERE cancelled_by_id = ?').run(targetId);
+    db.prepare('UPDATE progress_logs SET author_id = ? WHERE author_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE completion_evidence SET uploaded_by_id = ? WHERE uploaded_by_id = ?').run(reassignTo, targetId);
+    db.prepare('UPDATE extension_requests SET approver_id = ? WHERE approver_id = ?').run(reassignTo, targetId);
+    db.prepare('DELETE FROM extension_requests WHERE requested_by_id = ?').run(targetId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return res.status(500).json({ error: err?.message || 'Failed to remove user.' });
   }
-  db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
+  logAudit('user', targetId, req.user.id, 'deleted_user', { name: target.name, role: target.org_role, reassigned_to: reassignTo });
   res.json({ ok: true });
 });
 
@@ -245,6 +567,13 @@ app.get('/api/auth/config', (_req, res) => {
 });
 
 app.post('/api/auth/google-config', (req, res) => {
+  const userCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
+  if (userCount > 0) {
+    if (!req.user) return res.status(401).json({ error: 'Authentication required.' });
+    if (!isSuperAdmin(req.user)) {
+      return res.status(403).json({ error: 'Only the GM (Superadmin) can update Google OAuth settings.' });
+    }
+  }
   const { google_client_id = '', google_allowed_domain = '' } = req.body || {};
   const existing = db.prepare('SELECT id FROM org_settings WHERE id = 1').get();
   if (!existing) {
@@ -262,7 +591,7 @@ app.post('/api/auth/google-config', (req, res) => {
 });
 
 // REAL GOOGLE SIGN-IN (Verifies Google Identity Services ID Token via Google tokeninfo)
-app.post('/api/auth/google', async (req, res) => {
+app.post('/api/auth/google', authRateLimit, async (req, res) => {
   const { credential, org_name } = req.body || {};
   const clientId = getGoogleClientId();
   if (!clientId) {
@@ -321,8 +650,8 @@ app.post('/api/auth/google', async (req, res) => {
       }
 
       const newUserId = uid('u');
-      const role = totalUsers === 0 ? 'Coordinator' : 'Member';
-      const title = totalUsers === 0 ? 'Workspace Coordinator' : 'Team Member';
+      const role = totalUsers === 0 ? 'GM' : 'Member';
+      const title = totalUsers === 0 ? 'General Manager (Superadmin)' : 'Team Member';
       db.prepare(`
         INSERT INTO users (id, name, email, password_hash, title, org_role, department_id, manager_id, avatar_color, avatar_url)
         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, '#0E72ED', ?)
@@ -345,15 +674,27 @@ app.post('/api/auth/google', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', authRateLimit, (req, res) => {
   const { email, password } = req.body || {};
   if (!email) return res.status(400).json({ error: 'Email is required.' });
   const row = db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)').get(email.trim());
   if (!row) {
-    return res.status(401).json({ error: 'No account found with that email.' });
-  }
-  if (row.password_hash && row.password_hash !== hashPassword(password || '')) {
     return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+  if (!row.password_hash) {
+    if (IS_PROD) {
+      return res.status(401).json({ error: 'This account has no password set. Sign in with Google or set a password first.' });
+    }
+  } else {
+    const check = verifyPassword(password || '', row.password_hash);
+    if (!check.valid) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (check.needsRehash) {
+      try {
+        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password || ''), row.id);
+      } catch {}
+    }
   }
   const { password_hash, ...safeUser } = row;
   setSessionCookie(res, safeUser.id);
@@ -401,8 +742,10 @@ app.get('/api/bootstrap', (req, res) => {
       settings: { ...settings, google_client_id: googleClientId },
     });
   }
-  const departments = db.prepare('SELECT * FROM departments ORDER BY name ASC').all();
-  const actions = loadAllEnrichedActions();
+  const allDepartments = db.prepare('SELECT * FROM departments ORDER BY name ASC').all();
+  const departments = getVisibleDepartmentsFor(req.user, allDepartments);
+  const visibleUsers = getVisibleUsersFor(req.user, users);
+  const actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const kpis = computeKPIs(actions, settings);
 
   // Persistent non-dismissible notifications for current user (strictly derived from open owned actions!)
@@ -411,26 +754,37 @@ app.get('/api/bootstrap', (req, res) => {
     .sort((a, b) => a.days_to_due - b.days_to_due);
 
   // Pending approvals relevant to current user
-  const pendingVerifications =
-    req.user.org_role === 'Coordinator'
-      ? actions.filter((a) => a.status === 'Pending Verification' && a.owner_id !== req.user.id).length
-      : 0;
+  const canVerify = req.user.org_role === 'Coordinator' || req.user.org_role === 'GM';
+  const pendingVerifications = canVerify
+    ? actions.filter((a) => a.status === 'Pending Verification' && a.owner_id !== req.user.id).length
+    : 0;
   const pendingExtensions = db
-    .prepare("SELECT COUNT(*) AS cnt FROM extension_requests WHERE status = 'Pending' AND approver_id = ?")
-    .get(req.user.id).cnt;
-  const pendingReassignments =
-    req.user.org_role === 'Coordinator'
-      ? actions.filter((a) => a.status === 'Assigned' && a.reassignment_request).length
-      : 0;
+    .prepare("SELECT action_id FROM extension_requests WHERE status = 'Pending' AND approver_id = ?")
+    .all(req.user.id)
+    .filter((ex) => actions.some((a) => a.id === ex.action_id)).length;
+  const pendingReassignments = canVerify
+    ? actions.filter((a) => a.status === 'Assigned' && a.reassignment_request).length
+    : 0;
+
+  const publicSettings = isSuperAdmin(req.user)
+    ? { ...settings, google_client_id: googleClientId }
+    : {
+        ...settings,
+        google_client_id: googleClientId,
+        gemini_api_key: '',
+        turn_credential: '',
+        turn_username: '',
+        whatsapp_access_token: '',
+      };
 
   res.json({
     needsSetup: false,
     needsAuth: false,
     googleClientId,
     currentUser: req.user,
-    users,
+    users: visibleUsers,
     departments,
-    settings: { ...settings, google_client_id: googleClientId },
+    settings: publicSettings,
     kpis,
     myPersistentAlerts,
     pendingApprovalsCount: pendingVerifications + pendingExtensions + pendingReassignments,
@@ -441,7 +795,7 @@ app.get('/api/bootstrap', (req, res) => {
 app.get('/api/dashboard', requireAuth, (req, res) => {
   const settings = getSettings();
   const { layer, department_id, owner_id, search } = req.query;
-  let actions = loadAllEnrichedActions();
+  let actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
 
   if (layer && layer !== 'all') {
     actions = actions.filter((a) => String(a.source_layer) === String(layer));
@@ -526,7 +880,7 @@ app.get('/api/meetings', requireAuth, (req, res) => {
   const usersMap = getUsersMap();
   const deptsMap = new Map(db.prepare('SELECT * FROM departments').all().map((d) => [d.id, d]));
   const rows = db.prepare('SELECT * FROM meetings ORDER BY scheduled_at DESC').all();
-  const actions = loadAllEnrichedActions();
+  const actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const notesCountRows = db
     .prepare('SELECT meeting_id, COUNT(*) AS cnt FROM meeting_notes GROUP BY meeting_id')
     .all();
@@ -604,7 +958,7 @@ app.get('/api/meetings/:id', requireAuth, (req, res) => {
 
   const participants = participantIds.map((uidKey) => usersMap.get(uidKey)).filter(Boolean);
 
-  const allActions = loadAllEnrichedActions();
+  const allActions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const tasks = allActions.filter((a) => a.meeting_id === m.id);
   const escalatedItems = allActions.filter((a) => a.escalated_to_meeting_id === m.id && a.is_active);
   const priorOpenTasks = allActions.filter(
@@ -677,7 +1031,9 @@ app.get('/api/meetings/:id/minutes', requireAuth, (req, res) => {
     .prepare('SELECT * FROM meeting_attendance WHERE meeting_id = ? ORDER BY joined_at ASC')
     .all(m.id)
     .map((a) => ({ ...a, user: usersMap.get(a.user_id) || null }));
-  const tasks = loadAllEnrichedActions().filter((a) => a.meeting_id === m.id);
+  const tasks = loadAllEnrichedActions().filter(
+    (a) => a.meeting_id === m.id && canUserAccessAction(req.user, a)
+  );
 
   const html = buildMinutesHtml({
     orgName: settings.org_name,
@@ -696,13 +1052,15 @@ app.get('/api/meetings/:id/minutes', requireAuth, (req, res) => {
   res.send(html);
 });
 
-app.post('/api/meetings', requireAuth, (req, res) => {
+app.post('/api/meetings', requireAuth, async (req, res) => {
   const {
     layer,
     title,
     department_id,
     cadence,
     recurrence = 'None',
+    hod_only = false,
+    gm_hod_only = false,
     scheduled_at,
     agenda_items,
     host_id,
@@ -710,8 +1068,31 @@ app.post('/api/meetings', requireAuth, (req, res) => {
     participant_ids = [],
     publish_now,
   } = req.body || {};
-  if (!layer || !title || !scheduled_at) {
+  const isHodOnly = Boolean(hod_only);
+  const isGmHodOnly = !isHodOnly && Boolean(gm_hod_only);
+  const finalLayer = isHodOnly ? 2 : isGmHodOnly ? 3 : Number(layer);
+  if (!finalLayer || !title || !scheduled_at) {
     return res.status(400).json({ error: 'Layer (1-4), title, and scheduled date/time are required.' });
+  }
+  if ((isHodOnly || isGmHodOnly) && !isExecutiveRole(req.user) && !isAnyDepartmentHead(req.user)) {
+    return res.status(403).json({
+      error: isHodOnly
+        ? 'Only Management or a Department Head can schedule an All-Heads meeting.'
+        : 'Only Management/GM or a Department Head can schedule a GM & HOD meeting.',
+    });
+  }
+  const resolvedDeptId = isHodOnly
+    ? null
+    : isExecutiveRole(req.user)
+    ? department_id || null
+    : req.user.department_id || null;
+  if (!isHodOnly && !isExecutiveRole(req.user)) {
+    if (department_id && department_id !== req.user.department_id) {
+      return res.status(403).json({ error: 'You can only schedule meetings for your own department.' });
+    }
+    if (!resolvedDeptId) {
+      return res.status(403).json({ error: 'You must belong to a department to schedule meetings.' });
+    }
   }
   const id = uid('mtg');
   const now = new Date().toISOString();
@@ -722,21 +1103,23 @@ app.post('/api/meetings', requireAuth, (req, res) => {
   );
 
   const defaultCadence =
-    cadence || (Number(layer) === 1 ? 'Weekly' : Number(layer) === 4 ? 'Twice Monthly' : 'Monthly');
+    cadence || (finalLayer === 1 ? 'Weekly' : finalLayer === 4 ? 'Twice Monthly' : 'Monthly');
   const validRecurrence = ['None', 'Weekly', 'Twice Monthly', 'Monthly'].includes(recurrence) ? recurrence : 'None';
 
   db.prepare(`
     INSERT INTO meetings (
-      id, layer, title, department_id, cadence, recurrence, scheduled_at, status,
+      id, layer, title, department_id, cadence, recurrence, hod_only, gm_hod_only, scheduled_at, status,
       agenda_published_at, agenda_items_json, host_id, coordinator_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Scheduled', ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', ?, ?, ?, ?, ?)
   `).run(
     id,
-    Number(layer),
+    finalLayer,
     title.trim(),
-    department_id || null,
+    resolvedDeptId,
     defaultCadence,
     validRecurrence,
+    isHodOnly ? 1 : 0,
+    isGmHodOnly ? 1 : 0,
     scheduled_at,
     publish_now ? now : null,
     JSON.stringify(formattedAgenda),
@@ -745,32 +1128,112 @@ app.post('/api/meetings', requireAuth, (req, res) => {
     now
   );
 
-  if (Array.isArray(participant_ids)) {
-    const insPart = db.prepare('INSERT OR IGNORE INTO meeting_participants (meeting_id, user_id) VALUES (?, ?)');
+  const insPart = db.prepare('INSERT OR IGNORE INTO meeting_participants (meeting_id, user_id) VALUES (?, ?)');
+  if (isHodOnly) {
+    // Automatically invite all Department Heads (HODs) and leadership — never regular employees
+    const hodUsers = db
+      .prepare(`
+        SELECT DISTINCT u.id FROM users u
+        LEFT JOIN departments d ON d.hod_user_id = u.id
+        WHERE u.org_role = 'HOD' OR d.id IS NOT NULL
+      `)
+      .all();
+    for (const h of hodUsers) insPart.run(id, h.id);
+    if (Array.isArray(participant_ids)) {
+      for (const pid of participant_ids) {
+        if (!pid) continue;
+        const pu = db.prepare('SELECT id, org_role FROM users WHERE id = ?').get(pid);
+        if (pu && (isExecutiveRole(pu) || isAnyDepartmentHead(pu))) {
+          insPart.run(id, pid);
+        }
+      }
+    }
+  } else if (isGmHodOnly) {
+    // Automatically invite all GM users and the selected department's Head (never regular employees)
+    const gmUsers = db.prepare("SELECT id FROM users WHERE org_role = 'GM'").all();
+    for (const gm of gmUsers) insPart.run(id, gm.id);
+    if (resolvedDeptId) {
+      const dept = db.prepare('SELECT hod_user_id FROM departments WHERE id = ?').get(resolvedDeptId);
+      if (dept?.hod_user_id) insPart.run(id, dept.hod_user_id);
+      const deptHods = db
+        .prepare("SELECT id FROM users WHERE department_id = ? AND org_role = 'HOD'")
+        .all(resolvedDeptId);
+      for (const h of deptHods) insPart.run(id, h.id);
+    }
+    if (Array.isArray(participant_ids)) {
+      for (const pid of participant_ids) {
+        if (!pid) continue;
+        const pu = db.prepare('SELECT id, org_role, department_id FROM users WHERE id = ?').get(pid);
+        if (pu && (isExecutiveRole(pu) || (isAnyDepartmentHead(pu) && (!resolvedDeptId || pu.department_id === resolvedDeptId)))) {
+          insPart.run(id, pid);
+        }
+      }
+    }
+  } else if (Array.isArray(participant_ids)) {
     for (const pid of participant_ids) {
-      if (pid) insPart.run(id, pid);
+      if (!pid) continue;
+      if (!isExecutiveRole(req.user) && resolvedDeptId) {
+        const pu = db.prepare('SELECT department_id FROM users WHERE id = ?').get(pid);
+        if (!pu || pu.department_id !== resolvedDeptId) continue;
+      }
+      insPart.run(id, pid);
     }
   }
 
-  logAudit('meeting', id, req.user.id, 'created_meeting', { layer, title, recurrence: validRecurrence });
-  res.status(201).json({ id });
+  logAudit('meeting', id, req.user.id, 'created_meeting', { layer: finalLayer, title, recurrence: validRecurrence, hod_only: isHodOnly, gm_hod_only: isGmHodOnly });
+
+  // Automatically dispatch WhatsApp invites (Cloud API if configured, else 1-click wa.me links)
+  const createdMeeting = db.prepare('SELECT * FROM meetings WHERE id = ?').get(id);
+  const origin = `${req.protocol}://${req.get('host')}`;
+  let whatsapp = null;
+  try {
+    whatsapp = await sendMeetingWhatsAppInvites({
+      meeting: createdMeeting,
+      origin,
+      logEvent: true,
+    });
+  } catch (err) {
+    whatsapp = { configured: false, sent: 0, failed: 0, total: 0, invites: [], error: err?.message };
+  }
+
+  res.status(201).json({ id, whatsapp });
 });
 
-app.patch('/api/meetings/:id/participants', requireAuth, (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.post('/api/meetings/:id/whatsapp-invite', requireMeetingAccess, async (req, res) => {
+  const origin = `${req.protocol}://${req.get('host')}`;
+  const sendNow = Boolean(req.body?.send_now);
+  const whatsapp = await sendMeetingWhatsAppInvites({
+    meeting: req.meeting,
+    origin,
+    logEvent: sendNow,
+  });
+  res.json(whatsapp);
+});
+
+app.patch('/api/meetings/:id/participants', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
   const { participant_ids = [] } = req.body || {};
   db.prepare('DELETE FROM meeting_participants WHERE meeting_id = ?').run(m.id);
   const ins = db.prepare('INSERT OR IGNORE INTO meeting_participants (meeting_id, user_id) VALUES (?, ?)');
   for (const pid of participant_ids) {
-    if (pid) ins.run(m.id, pid);
+    if (!pid) continue;
+    if (Number(m.hod_only) === 1 || Number(m.gm_hod_only) === 1) {
+      const pu = db.prepare('SELECT id, org_role, department_id FROM users WHERE id = ?').get(pid);
+      if (!pu || (!isExecutiveRole(pu) && !isAnyDepartmentHead(pu))) continue;
+      if (Number(m.gm_hod_only) === 1 && m.department_id && !isExecutiveRole(pu) && pu.department_id !== m.department_id) {
+        continue;
+      }
+    } else if (!isExecutiveRole(req.user) && m.department_id) {
+      const pu = db.prepare('SELECT department_id FROM users WHERE id = ?').get(pid);
+      if (!pu || pu.department_id !== m.department_id) continue;
+    }
+    ins.run(m.id, pid);
   }
   res.json({ ok: true, participant_ids });
 });
 
-app.patch('/api/meetings/:id/agenda', (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.patch('/api/meetings/:id/agenda', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
 
   const { agenda_items, publish } = req.body || {};
   const nextAgenda = agenda_items !== undefined ? JSON.stringify(agenda_items) : m.agenda_items_json;
@@ -786,9 +1249,8 @@ app.patch('/api/meetings/:id/agenda', (req, res) => {
   res.json({ ok: true, agenda_published_at: nextPub });
 });
 
-app.post('/api/meetings/:id/start', (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.post('/api/meetings/:id/start', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
   const now = new Date().toISOString();
   db.prepare("UPDATE meetings SET status = 'In Progress', started_at = COALESCE(started_at, ?) WHERE id = ?").run(
     now,
@@ -799,9 +1261,8 @@ app.post('/api/meetings/:id/start', (req, res) => {
 });
 
 // HOST / COORDINATOR CREATES MEETING NOTES LIVE
-app.post('/api/meetings/:id/notes', (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.post('/api/meetings/:id/notes', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
 
   const { note_type = 'Note', content } = req.body || {};
   if (!content || !content.trim()) {
@@ -831,9 +1292,8 @@ app.post('/api/meetings/:id/notes', (req, res) => {
   res.status(201).json({ id, meeting_id: m.id, author_id: req.user.id, note_type, content: content.trim(), created_at: now });
 });
 
-app.delete('/api/meetings/:id/notes/:noteId', (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.delete('/api/meetings/:id/notes/:noteId', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
   db.prepare('DELETE FROM meeting_notes WHERE id = ? AND meeting_id = ?').run(req.params.noteId, m.id);
   logAudit('meeting', m.id, req.user.id, 'deleted_note', { note_id: req.params.noteId });
   broadcastRoomEvent(m.id, { type: 'meeting-sync', area: 'notes' });
@@ -841,7 +1301,7 @@ app.delete('/api/meetings/:id/notes/:noteId', (req, res) => {
 });
 
 // DELETE MEETING RECORDING (removes DB row + video file from disk)
-app.delete('/api/meetings/:id/recordings/:recId', (req, res) => {
+app.delete('/api/meetings/:id/recordings/:recId', requireMeetingAccess, (req, res) => {
   const rec = db
     .prepare('SELECT * FROM meeting_recordings WHERE id = ? AND meeting_id = ?')
     .get(req.params.recId, req.params.id);
@@ -862,9 +1322,8 @@ app.delete('/api/meetings/:id/recordings/:recId', (req, res) => {
 });
 
 // DELETE MEETING (cleans up recording files, unlinks tasks, deletes meeting + notes + recordings)
-app.delete('/api/meetings/:id', (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.delete('/api/meetings/:id', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
 
   const recs = db.prepare('SELECT file_path FROM meeting_recordings WHERE meeting_id = ?').all(m.id);
   for (const rec of recs) {
@@ -886,9 +1345,8 @@ app.delete('/api/meetings/:id', (req, res) => {
 });
 
 // HOST / COORDINATOR CREATES TASK DIRECTLY INSIDE MEETING
-app.post('/api/meetings/:id/tasks', (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.post('/api/meetings/:id/tasks', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
 
   const { description, owner_id, priority = 'Medium', original_due_date, contributor_ids = [] } = req.body || {};
   if (!description?.trim() || !owner_id || !original_due_date) {
@@ -901,6 +1359,9 @@ app.post('/api/meetings/:id/tasks', (req, res) => {
     ['Board', 'GM', 'Coordinator', 'HOD'].includes(req.user.org_role);
   if (!canCreate) {
     return res.status(403).json({ error: 'Only the Meeting Host or Coordinator can assign meeting tasks.' });
+  }
+  if (!canAssignToOwner(req.user, owner_id)) {
+    return res.status(403).json({ error: 'You can only assign tasks to employees within your own department.' });
   }
 
   const actionId = generateActionId();
@@ -960,9 +1421,8 @@ app.post('/api/meetings/:id/tasks', (req, res) => {
 });
 
 // END MEETING -> Archives summary, keeps Notes + Tasks under meeting, and auto-schedules next recurring meeting!
-app.post('/api/meetings/:id/end', requireAuth, (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.post('/api/meetings/:id/end', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
 
   const { summary } = req.body || {};
   const now = new Date().toISOString();
@@ -981,9 +1441,9 @@ app.post('/api/meetings/:id/end', requireAuth, (req, res) => {
       }));
       db.prepare(`
         INSERT INTO meetings (
-          id, layer, title, department_id, cadence, recurrence, scheduled_at, status,
+          id, layer, title, department_id, cadence, recurrence, hod_only, gm_hod_only, scheduled_at, status,
           agenda_published_at, agenda_items_json, host_id, coordinator_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Scheduled', NULL, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', NULL, ?, ?, ?, ?)
       `).run(
         nextMeetingId,
         m.layer,
@@ -991,6 +1451,8 @@ app.post('/api/meetings/:id/end', requireAuth, (req, res) => {
         m.department_id,
         m.cadence,
         m.recurrence,
+        Number(m.hod_only) === 1 ? 1 : 0,
+        Number(m.gm_hod_only) === 1 ? 1 : 0,
         nextIso,
         JSON.stringify(resetAgenda),
         m.host_id,
@@ -1025,9 +1487,8 @@ app.post('/api/meetings/:id/end', requireAuth, (req, res) => {
 });
 
 // SAVE MANUAL VIDEO CALL RECORDING UNDER MEETING (with optional live speech transcript)
-app.post('/api/meetings/:id/recordings', requireAuth, upload.single('recording'), (req, res) => {
-  const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
-  if (!m) return res.status(404).json({ error: 'Meeting not found' });
+app.post('/api/meetings/:id/recordings', requireMeetingAccess, upload.single('recording'), (req, res) => {
+  const m = req.meeting;
   if (!req.file) return res.status(400).json({ error: 'Recording file is required.' });
 
   const id = uid('rec');
@@ -1092,24 +1553,24 @@ app.post('/api/meetings/:id/recordings/:recId/analyze', requireAuth, async (req,
 });
 
 // QUARTERLY KPI TRENDS & CSV/EXCEL EXPORTS FOR BOARD REVIEWS
-app.get('/api/analytics/trends', requireAuth, (_req, res) => {
+app.get('/api/analytics/trends', requireAuth, (req, res) => {
   const settings = getSettings();
-  const actions = loadAllEnrichedActions();
+  const actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const trends = computeQuarterlyTrends(actions, settings, 6);
   res.json(trends);
 });
 
-app.get('/api/export/actions.csv', requireAuth, (_req, res) => {
-  const actions = loadAllEnrichedActions();
+app.get('/api/export/actions.csv', requireAuth, (req, res) => {
+  const actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const csv = buildActionsCsv(actions);
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="MeetGov_Actions_${todayDateOnly()}.csv"`);
   res.send(csv);
 });
 
-app.get('/api/export/kpis.csv', requireAuth, (_req, res) => {
+app.get('/api/export/kpis.csv', requireAuth, (req, res) => {
   const settings = getSettings();
-  const actions = loadAllEnrichedActions();
+  const actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const kpis = computeKPIs(actions, settings);
   const trends = computeQuarterlyTrends(actions, settings, 6);
   const csv = buildKpisCsv(trends, kpis);
@@ -1121,7 +1582,7 @@ app.get('/api/export/kpis.csv', requireAuth, (_req, res) => {
 // ==================== ACTION POINTS CRUD & STRICT STATE MACHINE ====================
 app.get('/api/actions', requireAuth, (req, res) => {
   const { status, layer, owner_id, priority, color, search } = req.query;
-  let actions = loadAllEnrichedActions();
+  let actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
 
   if (status && status !== 'all') {
     if (status === 'open') actions = actions.filter((a) => a.is_active);
@@ -1146,9 +1607,8 @@ app.get('/api/actions', requireAuth, (req, res) => {
   res.json({ actions });
 });
 
-app.get('/api/actions/:id', (req, res) => {
-  const action = getEnrichedActionById(req.params.id);
-  if (!action) return res.status(404).json({ error: 'Action point not found' });
+app.get('/api/actions/:id', requireActionAccess, (req, res) => {
+  const action = req.actionItem;
   const usersMap = getUsersMap();
   const audit = db
     .prepare("SELECT * FROM audit_logs WHERE entity_type = 'action_point' AND entity_id = ? ORDER BY created_at DESC")
@@ -1175,6 +1635,15 @@ app.post('/api/actions', requireAuth, (req, res) => {
 
   if (!description?.trim() || !owner_id || !original_due_date) {
     return res.status(400).json({ error: 'Description, single named Owner, and Due Date are required.' });
+  }
+  if (!canAssignToOwner(req.user, owner_id)) {
+    return res.status(403).json({ error: 'You can only assign tasks to employees within your own department.' });
+  }
+  if (meeting_id) {
+    const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(meeting_id);
+    if (!m || !canUserAccessMeeting(req.user, m)) {
+      return res.status(403).json({ error: 'You do not have access to the selected meeting.' });
+    }
   }
 
   const actionId = generateActionId();
@@ -1235,7 +1704,7 @@ app.post('/api/actions', requireAuth, (req, res) => {
 });
 
 // Step 3: Owner accepts item (Assigned -> In Progress)
-app.post('/api/actions/:id/accept', (req, res) => {
+app.post('/api/actions/:id/accept', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.owner_id !== req.user.id) {
@@ -1257,7 +1726,7 @@ app.post('/api/actions/:id/accept', (req, res) => {
 });
 
 // Step 3 alt: Owner requests reassignment or different deadline before accepting
-app.post('/api/actions/:id/request-reassignment', (req, res) => {
+app.post('/api/actions/:id/request-reassignment', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.owner_id !== req.user.id) {
@@ -1296,7 +1765,7 @@ app.post('/api/actions/:id/request-reassignment', (req, res) => {
 });
 
 // Coordinator/Chair/Exec reassigns owner -> transfers persistent notification automatically!
-app.post('/api/actions/:id/reassign', (req, res) => {
+app.post('/api/actions/:id/reassign', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   const allowed =
@@ -1335,7 +1804,7 @@ app.post('/api/actions/:id/reassign', (req, res) => {
 });
 
 // Step 4: Append-only immutable progress log
-app.post('/api/actions/:id/progress', (req, res) => {
+app.post('/api/actions/:id/progress', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.status === 'Closed' || row.status === 'Cancelled') {
@@ -1378,7 +1847,7 @@ app.post('/api/actions/:id/progress', (req, res) => {
 });
 
 // Step 5: Flag Blocker (In Progress -> Blocked) & optionally escalate to a higher-layer meeting
-app.post('/api/actions/:id/block', (req, res) => {
+app.post('/api/actions/:id/block', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.owner_id !== req.user.id) {
@@ -1415,7 +1884,7 @@ app.post('/api/actions/:id/block', (req, res) => {
   res.json({ action: getEnrichedActionById(row.id) });
 });
 
-app.post('/api/actions/:id/unblock', (req, res) => {
+app.post('/api/actions/:id/unblock', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   const allowed =
@@ -1443,7 +1912,7 @@ app.post('/api/actions/:id/unblock', (req, res) => {
 });
 
 // Step 6: Request & Approve Extension (Line Manager only; original_due_date remains immutable!)
-app.post('/api/actions/:id/extensions', (req, res) => {
+app.post('/api/actions/:id/extensions', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.owner_id !== req.user.id) {
@@ -1479,9 +1948,13 @@ app.post('/api/actions/:id/extensions', (req, res) => {
   res.status(201).json({ action: getEnrichedActionById(row.id) });
 });
 
-app.post('/api/extensions/:extId/decide', (req, res) => {
+app.post('/api/extensions/:extId/decide', requireAuth, (req, res) => {
   const ext = db.prepare('SELECT * FROM extension_requests WHERE id = ?').get(req.params.extId);
   if (!ext) return res.status(404).json({ error: 'Extension request not found' });
+  const extAction = getEnrichedActionById(ext.action_id);
+  if (!extAction || !canUserAccessAction(req.user, extAction)) {
+    return res.status(403).json({ error: 'This task is private to the assigned employee and their department head.' });
+  }
   if (ext.status !== 'Pending') return res.status(400).json({ error: 'Extension request already decided.' });
 
   const allowed =
@@ -1531,7 +2004,7 @@ app.post('/api/extensions/:extId/decide', (req, res) => {
 });
 
 // Step 7: Upload Completion Evidence (File, Link, or Note) & Submit for Closure
-app.post('/api/actions/:id/evidence', upload.single('file'), (req, res) => {
+app.post('/api/actions/:id/evidence', requireActionAccess, upload.single('file'), (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
 
@@ -1565,7 +2038,7 @@ app.post('/api/actions/:id/evidence', upload.single('file'), (req, res) => {
 });
 
 // DELETE COMPLETION EVIDENCE ITEM
-app.delete('/api/actions/:id/evidence/:evId', (req, res) => {
+app.delete('/api/actions/:id/evidence/:evId', requireActionAccess, (req, res) => {
   const ev = db
     .prepare('SELECT * FROM completion_evidence WHERE id = ? AND action_id = ?')
     .get(req.params.evId, req.params.id);
@@ -1585,9 +2058,12 @@ app.delete('/api/actions/:id/evidence/:evId', (req, res) => {
 });
 
 // DELETE ACTION POINT / TASK
-app.delete('/api/actions/:id', (req, res) => {
+app.delete('/api/actions/:id', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action point not found' });
+  if (!isExecutiveRole(req.user) && !isDepartmentHeadOf(req.user, req.actionItem.owner?.department_id)) {
+    return res.status(403).json({ error: 'Only a Department Head or Coordinator can delete a task.' });
+  }
 
   const evs = db.prepare('SELECT url_or_path FROM completion_evidence WHERE action_id = ?').all(row.id);
   for (const ev of evs) {
@@ -1610,7 +2086,7 @@ app.delete('/api/actions/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/actions/:id/submit-closure', (req, res) => {
+app.post('/api/actions/:id/submit-closure', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.owner_id !== req.user.id) {
@@ -1649,14 +2125,14 @@ app.post('/api/actions/:id/submit-closure', (req, res) => {
 });
 
 // Step 8: Coordinator Verifies & Closes (OR Rejects back to In Progress)
-app.post('/api/actions/:id/verify', (req, res) => {
+app.post('/api/actions/:id/verify', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.status !== 'Pending Verification') {
     return res.status(400).json({ error: 'Only items in Pending Verification can be verified.' });
   }
-  if (req.user.org_role !== 'Coordinator' && req.user.id !== row.coordinator_id) {
-    return res.status(403).json({ error: 'Only the Action Point Coordinator can verify evidence and close items.' });
+  if (req.user.org_role !== 'Coordinator' && req.user.org_role !== 'GM' && req.user.id !== row.coordinator_id) {
+    return res.status(403).json({ error: 'Only the Action Point Coordinator or GM (Superadmin) can verify evidence and close items.' });
   }
   if (row.owner_id === req.user.id) {
     return res.status(403).json({ error: 'Separation of duties: You cannot verify and close your own action item.' });
@@ -1717,7 +2193,7 @@ app.post('/api/actions/:id/verify', (req, res) => {
 });
 
 // Chair approves Cancellation (clears persistent alert!)
-app.post('/api/actions/:id/cancel', (req, res) => {
+app.post('/api/actions/:id/cancel', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
 
@@ -1741,7 +2217,7 @@ app.post('/api/actions/:id/cancel', (req, res) => {
 });
 
 // Reopen Closed item (re-triggers persistent notification!)
-app.post('/api/actions/:id/reopen', (req, res) => {
+app.post('/api/actions/:id/reopen', requireActionAccess, (req, res) => {
   const row = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Action not found' });
   if (row.status !== 'Closed') return res.status(400).json({ error: 'Only Closed items can be reopened.' });
@@ -1779,7 +2255,7 @@ app.post('/api/actions/:id/reopen', (req, res) => {
 });
 
 // Split shared action into single-owner sub-actions!
-app.post('/api/actions/:id/split', (req, res) => {
+app.post('/api/actions/:id/split', requireActionAccess, (req, res) => {
   const parent = db.prepare('SELECT * FROM action_points WHERE id = ?').get(req.params.id);
   if (!parent) return res.status(404).json({ error: 'Parent action not found' });
 
@@ -1845,7 +2321,7 @@ app.post('/api/actions/:id/split', (req, res) => {
 
 // ==================== APPROVALS, NOTIFICATIONS & AUTOMATION ====================
 app.get('/api/approvals', requireAuth, (req, res) => {
-  const actions = loadAllEnrichedActions();
+  const actions = loadAllEnrichedActions().filter((a) => canUserAccessAction(req.user, a));
   const usersMap = getUsersMap();
 
   const verifications = actions.filter((a) => a.status === 'Pending Verification');
@@ -1860,31 +2336,43 @@ app.get('/api/approvals', requireAuth, (req, res) => {
       requested_by: usersMap.get(ex.requested_by_id) || null,
       approver: usersMap.get(ex.approver_id) || null,
       action: actions.find((a) => a.id === ex.action_id) || null,
-    }));
+    }))
+    .filter((ex) => Boolean(ex.action));
 
   res.json({ verifications, extensions, reassignments, blockedItems, escalatedL2L3 });
 });
 
 app.get('/api/notifications', requireAuth, (req, res) => {
+  const visibleActionIds = new Set(
+    loadAllEnrichedActions()
+      .filter((a) => canUserAccessAction(req.user, a))
+      .map((a) => a.id)
+  );
   const events = db
     .prepare('SELECT * FROM notification_events ORDER BY created_at DESC LIMIT 100')
     .all()
-    .map((e) => ({ ...e, recipients: JSON.parse(e.recipients_json || '[]') }));
+    .map((e) => ({ ...e, recipients: JSON.parse(e.recipients_json || '[]') }))
+    .filter((e) => {
+      if (isExecutiveRole(req.user)) return true;
+      if (e.action_id && visibleActionIds.has(e.action_id)) return true;
+      if (e.recipients.includes(req.user.email)) return true;
+      return false;
+    });
   res.json({ events });
 });
 
-app.post('/api/automation/run-daily-sweep', (_req, res) => {
+app.post('/api/automation/run-daily-sweep', requireSuperAdmin, (_req, res) => {
   const result = runDailySweep();
   res.json(result);
 });
 
-app.post('/api/automation/weekly-digest', (_req, res) => {
+app.post('/api/automation/weekly-digest', requireSuperAdmin, (_req, res) => {
   const result = generateWeeklySundayDigest();
   res.json(result);
 });
 
 // ==================== SETTINGS ====================
-app.patch('/api/settings', requireAuth, (req, res) => {
+app.patch('/api/settings', requireSuperAdmin, (req, res) => {
   const s = getSettings();
   const {
     org_name,
@@ -1897,6 +2385,11 @@ app.patch('/api/settings', requireAuth, (req, res) => {
     turn_username,
     turn_credential,
     gemini_api_key,
+    whatsapp_enabled,
+    whatsapp_phone_number_id,
+    whatsapp_access_token,
+    whatsapp_default_country_code,
+    public_app_url,
     kpi_on_time_target,
     kpi_overdue_target,
     kpi_avg_days_overdue_target,
@@ -1916,6 +2409,11 @@ app.patch('/api/settings', requireAuth, (req, res) => {
         turn_username = ?,
         turn_credential = ?,
         gemini_api_key = ?,
+        whatsapp_enabled = ?,
+        whatsapp_phone_number_id = ?,
+        whatsapp_access_token = ?,
+        whatsapp_default_country_code = ?,
+        public_app_url = ?,
         kpi_on_time_target = ?,
         kpi_overdue_target = ?,
         kpi_avg_days_overdue_target = ?,
@@ -1933,6 +2431,13 @@ app.patch('/api/settings', requireAuth, (req, res) => {
     turn_username !== undefined ? String(turn_username).trim() : s.turn_username || '',
     turn_credential !== undefined ? String(turn_credential).trim() : s.turn_credential || '',
     gemini_api_key !== undefined ? String(gemini_api_key).trim() : s.gemini_api_key || '',
+    whatsapp_enabled !== undefined ? (whatsapp_enabled ? 1 : 0) : Number(s.whatsapp_enabled || 0),
+    whatsapp_phone_number_id !== undefined ? String(whatsapp_phone_number_id).trim() : s.whatsapp_phone_number_id || '',
+    whatsapp_access_token !== undefined ? String(whatsapp_access_token).trim() : s.whatsapp_access_token || '',
+    whatsapp_default_country_code !== undefined
+      ? String(whatsapp_default_country_code).replace(/\D/g, '') || '91'
+      : s.whatsapp_default_country_code || '91',
+    public_app_url !== undefined ? String(public_app_url).trim().replace(/\/+$/, '') : s.public_app_url || '',
     Number(kpi_on_time_target ?? s.kpi_on_time_target),
     Number(kpi_overdue_target ?? s.kpi_overdue_target),
     Number(kpi_avg_days_overdue_target ?? s.kpi_avg_days_overdue_target),
@@ -1943,14 +2448,39 @@ app.patch('/api/settings', requireAuth, (req, res) => {
   res.json({ settings: getSettings() });
 });
 
-// Serve built frontend in production if dist/ exists
+// Serve built frontend in production if dist/ exists (long-cache hashed assets, revalidate index.html)
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 if (fs.existsSync(DIST_DIR)) {
-  app.use(express.static(DIST_DIR));
+  app.use(
+    '/assets',
+    express.static(path.join(DIST_DIR, 'assets'), {
+      maxAge: '365d',
+      immutable: true,
+    })
+  );
+  app.use(
+    express.static(DIST_DIR, {
+      maxAge: '1h',
+      index: false,
+    })
+  );
   app.get('/{*splat}', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(path.join(DIST_DIR, 'index.html'));
   });
 }
+
+// Clean JSON error response for rejected file uploads or malformed JSON
+app.use((err, _req, res, next) => {
+  if (!err) return next();
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body.' });
+  }
+  if (err.name === 'MulterError' || String(err.message || '').includes('blocked for security')) {
+    return res.status(400).json({ error: err.message });
+  }
+  return next(err);
+});
 
 const httpServer = http.createServer(app);
 attachSignaling(httpServer);

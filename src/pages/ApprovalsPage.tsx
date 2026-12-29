@@ -124,7 +124,7 @@ export function ApprovalsPage({ currentUser, refreshKey, onChanged, onSelectActi
                   >
                     Inspect Proof
                   </button>
-                  {currentUser.org_role === 'Coordinator' && a.owner_id !== currentUser.id && (
+                  {(currentUser.org_role === 'Coordinator' || currentUser.org_role === 'GM') && a.owner_id !== currentUser.id && (
                     <button
                       disabled={busyId === a.id}
                       onClick={() => quickVerify(a.id)}

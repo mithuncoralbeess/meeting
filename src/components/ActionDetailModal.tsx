@@ -131,7 +131,10 @@ export function ActionDetailModal({
   }
 
   const isOwner = action?.owner_id === currentUser.id;
-  const isCoordinator = currentUser.org_role === 'Coordinator' || action?.coordinator_id === currentUser.id;
+  const isCoordinator =
+    currentUser.org_role === 'Coordinator' ||
+    currentUser.org_role === 'GM' ||
+    action?.coordinator_id === currentUser.id;
   const isChairOrExec =
     action?.chair_id === currentUser.id || currentUser.org_role === 'Board' || currentUser.org_role === 'GM';
   const isContributor = !!action?.contributors.some((c) => c.id === currentUser.id);

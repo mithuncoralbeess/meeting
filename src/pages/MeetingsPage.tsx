@@ -13,6 +13,7 @@ import {
   FileText,
   Film,
   ListChecks,
+  MessageCircle,
   Play,
   Plus,
   Repeat,
@@ -29,6 +30,26 @@ import { api } from '../api';
 import type { ActionPoint, Department, Meeting, MeetingAttendance, MeetingNote, MeetingRecording, User } from '../types';
 import { ColorPill, EscalationBadge, LayerBadge, PriorityBadge, StatusBadge, UserAvatar } from '../components/StatusBadges';
 import { VideoCallRoom } from '../components/VideoCallRoom';
+
+interface WhatsAppInviteItem {
+  user_id: string;
+  name: string;
+  org_role: string;
+  phone: string;
+  status: 'sent' | 'ready' | 'no_phone' | 'failed';
+  error?: string;
+  wa_link: string;
+}
+
+interface WhatsAppInviteResult {
+  configured: boolean;
+  sent: number;
+  failed: number;
+  total: number;
+  join_url: string;
+  message: string;
+  invites: WhatsAppInviteItem[];
+}
 
 interface MeetingDetailData {
   meeting: Meeting;
@@ -68,7 +89,7 @@ export function MeetingsPage({
   onSelectAction,
 }: Props) {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
-  const [layerFilter, setLayerFilter] = useState<number | 'all'>('all');
+  const [layerFilter, setLayerFilter] = useState<number | 'all' | 'live'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(initialMeetingId || null);
   const [detail, setDetail] = useState<MeetingDetailData | null>(null);
   const [inVideoCall, setInVideoCall] = useState(Boolean(initialMeetingId));
@@ -92,11 +113,16 @@ export function MeetingsPage({
   const [analyzingRecId, setAnalyzingRecId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [waModal, setWaModal] = useState<WhatsAppInviteResult | null>(null);
+  const [waCopied, setWaCopied] = useState(false);
 
   // Create Meeting form
+  const canScheduleAllHeads = ['Board', 'GM', 'Coordinator', 'HOD'].includes(currentUser.org_role);
   const [newLayer, setNewLayer] = useState<1 | 2 | 3 | 4>(2);
   const [newTitle, setNewTitle] = useState('');
-  const [newDept, setNewDept] = useState(departments[0]?.id || 'dept-exec');
+  const [newDept, setNewDept] = useState(currentUser.department_id || departments[0]?.id || '');
+  const [newHodOnly, setNewHodOnly] = useState(false);
+  const [newGmHodOnly, setNewGmHodOnly] = useState(false);
   const [newDateTime, setNewDateTime] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 2);
@@ -133,10 +159,12 @@ export function MeetingsPage({
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await api.post<{ id: string }>('/api/meetings', {
-        layer: newLayer,
+      const res = await api.post<{ id: string; whatsapp?: WhatsAppInviteResult | null }>('/api/meetings', {
+        layer: newHodOnly ? 2 : newGmHodOnly ? 3 : newLayer,
         title: newTitle,
-        department_id: newDept,
+        department_id: newHodOnly ? null : newDept,
+        hod_only: newHodOnly,
+        gm_hod_only: newGmHodOnly,
         recurrence: newRecurrence,
         scheduled_at: new Date(newDateTime).toISOString(),
         host_id: newHostId,
@@ -146,10 +174,15 @@ export function MeetingsPage({
       });
       setShowCreateModal(false);
       setNewTitle('');
+      setNewHodOnly(false);
+      setNewGmHodOnly(false);
       setNewParticipantIds([]);
       setNewRecurrence('None');
       await loadMeetings();
       setSelectedId(res.id);
+      if (res.whatsapp && res.whatsapp.invites?.length > 0) {
+        setWaModal(res.whatsapp);
+      }
       onChanged();
     } catch (err: any) {
       setError(err.message);
@@ -262,6 +295,16 @@ export function MeetingsPage({
                 <span>
                   Coordinator: <strong className="text-slate-800">{meeting.coordinator?.name}</strong>
                 </span>
+                {Boolean(meeting.hod_only) && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 font-bold text-amber-800">
+                    All Department Heads Only
+                  </span>
+                )}
+                {Boolean(meeting.gm_hod_only) && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2.5 py-0.5 font-bold text-violet-800">
+                    GM &amp; HOD Only
+                  </span>
+                )}
                 {meeting.recurrence && meeting.recurrence !== 'None' && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-0.5 font-bold text-[#0E72ED]">
                     <Repeat className="h-3 w-3" /> Repeats {meeting.recurrence}
@@ -293,6 +336,25 @@ export function MeetingsPage({
                   >
                     <Video className="h-4 w-4" />
                     {isLive ? 'Join Live Video Call' : isHostOrCoord ? 'Start Video Call as Host' : 'Join Video Call'}
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const res = await api.post<WhatsAppInviteResult>(`/api/meetings/${meeting.id}/whatsapp-invite`, {
+                          send_now: true,
+                        });
+                        setWaModal(res);
+                      } catch (e: any) {
+                        setError(e.message);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Invite
                   </button>
                   <button
                     onClick={() => {
@@ -969,7 +1031,13 @@ export function MeetingsPage({
   }
 
   // ==================== MEETINGS DIRECTORY ====================
-  const filtered = layerFilter === 'all' ? meetings : meetings.filter((m) => m.layer === layerFilter);
+  const liveMeetingsCount = meetings.filter((m) => m.status === 'In Progress').length;
+  const filtered =
+    layerFilter === 'all'
+      ? meetings
+      : layerFilter === 'live'
+      ? meetings.filter((m) => m.status === 'In Progress')
+      : meetings.filter((m) => m.layer === layerFilter);
 
   return (
     <div className="space-y-6">
@@ -1014,8 +1082,41 @@ export function MeetingsPage({
             >
               <Video className="h-4 w-4" /> Start Instant Call
             </button>
+            {canScheduleAllHeads && (
+              <>
+                <button
+                  onClick={() => {
+                    setNewHodOnly(true);
+                    setNewGmHodOnly(false);
+                    setNewLayer(2);
+                    setNewTitle('All Department Heads Sync');
+                    setShowCreateModal(true);
+                  }}
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-amber-400 px-5 py-3 text-xs font-extrabold text-slate-900 shadow-md hover:bg-amber-300"
+                >
+                  <Users className="h-4 w-4" /> All Heads Meeting
+                </button>
+                <button
+                  onClick={() => {
+                    setNewHodOnly(false);
+                    setNewGmHodOnly(true);
+                    setNewLayer(3);
+                    const deptLabel = departments.find((d) => d.id === newDept)?.name;
+                    setNewTitle(deptLabel ? `GM & ${deptLabel} Head Meeting` : 'GM & HOD Meeting');
+                    setShowCreateModal(true);
+                  }}
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-violet-500 px-5 py-3 text-xs font-extrabold text-white shadow-md hover:bg-violet-400"
+                >
+                  <Users className="h-4 w-4" /> GM &amp; HOD Meeting
+                </button>
+              </>
+            )}
             <button
-              onClick={() => setShowCreateModal(true)}
+              onClick={() => {
+                setNewHodOnly(false);
+                setNewGmHodOnly(false);
+                setShowCreateModal(true);
+              }}
               className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-white/15 border border-white/25 px-5 py-3 text-xs font-bold text-white hover:bg-white/25"
             >
               <Plus className="h-4 w-4" /> Schedule Meeting
@@ -1036,6 +1137,19 @@ export function MeetingsPage({
         >
           All Rooms ({meetings.length})
         </button>
+        {liveMeetingsCount > 0 && (
+          <button
+            onClick={() => setLayerFilter(layerFilter === 'live' ? 'all' : 'live')}
+            className={`btn-tactile inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition ${
+              layerFilter === 'live'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+            }`}
+          >
+            <span className="h-2 w-2 rounded-full bg-current animate-pulse" />
+            Live Now ({liveMeetingsCount})
+          </button>
+        )}
         {LAYER_META.map((l) => {
           const count = meetings.filter((m) => m.layer === l.layer).length;
           const active = layerFilter === l.layer;
@@ -1073,7 +1187,19 @@ export function MeetingsPage({
             className="card-playful rounded-[22px] border border-slate-100 bg-[#f8f9fc]/70 p-5 shadow-[0_2px_12px_rgba(15,23,42,0.03)] hover:bg-white"
           >
             <div className="flex items-center justify-between gap-2">
-              <LayerBadge layer={m.layer} />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <LayerBadge layer={m.layer} />
+                {Boolean(m.hod_only) && (
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-800">
+                    Heads Only
+                  </span>
+                )}
+                {Boolean(m.gm_hod_only) && (
+                  <span className="rounded-full bg-violet-100 px-2.5 py-0.5 text-[11px] font-bold text-violet-800">
+                    GM &amp; HOD Only
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-1.5">
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-bold ${
@@ -1164,13 +1290,61 @@ export function MeetingsPage({
               </button>
             </div>
 
+            {canScheduleAllHeads && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5">
+                  <div>
+                    <div className="text-xs font-bold text-amber-900">All Department Heads Only</div>
+                    <div className="text-[10px] text-amber-700">
+                      All HODs included · Employees blocked
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={newHodOnly}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setNewHodOnly(checked);
+                      if (checked) {
+                        setNewGmHodOnly(false);
+                        setNewLayer(2);
+                      }
+                    }}
+                    className="h-4 w-4 accent-amber-600"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2.5">
+                  <div>
+                    <div className="text-xs font-bold text-violet-900">GM &amp; HOD Only (1-on-1)</div>
+                    <div className="text-[10px] text-violet-700">
+                      GM + selected dept Head only · Employees blocked
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={newGmHodOnly}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setNewGmHodOnly(checked);
+                      if (checked) {
+                        setNewHodOnly(false);
+                        setNewLayer(3);
+                      }
+                    }}
+                    className="h-4 w-4 accent-violet-600"
+                  />
+                </label>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-xs font-bold text-slate-700">Meeting Layer</label>
                 <select
-                  value={newLayer}
+                  value={newHodOnly ? 2 : newGmHodOnly ? 3 : newLayer}
+                  disabled={newHodOnly || newGmHodOnly}
                   onChange={(e) => setNewLayer(Number(e.target.value) as any)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs disabled:bg-slate-100 disabled:text-slate-500"
                 >
                   <option value={1}>Layer 1 · Management/Board (Weekly)</option>
                   <option value={2}>Layer 2 · All-HODs &amp; GM (Monthly)</option>
@@ -1180,17 +1354,37 @@ export function MeetingsPage({
               </div>
               <div>
                 <label className="text-xs font-bold text-slate-700">Department</label>
-                <select
-                  value={newDept}
-                  onChange={(e) => setNewDept(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-                >
-                  {departments.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
-                </select>
+                {newHodOnly ? (
+                  <div className="mt-1 flex h-[34px] items-center rounded-lg border border-amber-200 bg-amber-50 px-3 text-xs font-bold text-amber-800">
+                    All Department Heads (HODs Only)
+                  </div>
+                ) : (
+                  <select
+                    value={newDept}
+                    onChange={(e) => {
+                      const nextDeptId = e.target.value;
+                      setNewDept(nextDeptId);
+                      setNewParticipantIds((prev) =>
+                        prev.filter((pid) => {
+                          const pu = users.find((u) => u.id === pid);
+                          return Boolean(
+                            pu &&
+                              (!nextDeptId ||
+                                pu.department_id === nextDeptId ||
+                                ['Board', 'GM', 'Coordinator'].includes(pu.org_role))
+                          );
+                        })
+                      );
+                    }}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  >
+                    {departments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
             </div>
 
@@ -1245,36 +1439,48 @@ export function MeetingsPage({
               </div>
             </div>
 
-            {users.length > 1 && (
-              <div>
-                <label className="text-xs font-bold text-slate-700">
-                  Invite Specific Participants (Grants access to private Layer 1 / Layer 3 meetings)
-                </label>
-                <div className="mt-1.5 flex flex-wrap gap-1.5 max-h-24 overflow-y-auto rounded-lg border border-slate-200 bg-[#f8f9fc] p-2">
-                  {users.map((u) => {
-                    const selected = newParticipantIds.includes(u.id);
-                    return (
-                      <button
-                        type="button"
-                        key={u.id}
-                        onClick={() =>
-                          setNewParticipantIds((prev) =>
-                            selected ? prev.filter((id) => id !== u.id) : [...prev, u.id]
-                          )
-                        }
-                        className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
-                          selected
-                            ? 'bg-[#0E72ED] text-white'
-                            : 'bg-white text-slate-600 border border-slate-200 hover:border-[#0E72ED]'
-                        }`}
-                      >
-                        {u.name} ({u.org_role})
-                      </button>
-                    );
-                  })}
+            {!newHodOnly && !newGmHodOnly && users.length > 1 && (() => {
+              const eligibleUsers = newDept
+                ? users.filter(
+                    (u) =>
+                      u.department_id === newDept ||
+                      ['Board', 'GM', 'Coordinator'].includes(u.org_role)
+                  )
+                : users;
+              const selectedDeptName = departments.find((d) => d.id === newDept)?.name;
+              return (
+                <div>
+                  <label className="text-xs font-bold text-slate-700">
+                    {newDept
+                      ? `Invite Participants (${selectedDeptName || 'Selected department'} & leadership only)`
+                      : 'Invite Participants (Only selected users can view or join)'}
+                  </label>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5 max-h-24 overflow-y-auto rounded-lg border border-slate-200 bg-[#f8f9fc] p-2">
+                    {eligibleUsers.map((u) => {
+                      const selected = newParticipantIds.includes(u.id);
+                      return (
+                        <button
+                          type="button"
+                          key={u.id}
+                          onClick={() =>
+                            setNewParticipantIds((prev) =>
+                              selected ? prev.filter((id) => id !== u.id) : [...prev, u.id]
+                            )
+                          }
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                            selected
+                              ? 'bg-[#0E72ED] text-white'
+                              : 'bg-white text-slate-600 border border-slate-200 hover:border-[#0E72ED]'
+                          }`}
+                        >
+                          {u.name} ({u.org_role})
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div>
               <label className="text-xs font-bold text-slate-700">Agenda Items (one per line)</label>
@@ -1313,6 +1519,100 @@ export function MeetingsPage({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* WhatsApp Meeting Join Invites Modal */}
+      {waModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                  <MessageCircle className="h-5 w-5 text-emerald-600" /> WhatsApp Meeting Invites
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {waModal.configured
+                    ? `Auto-sent ${waModal.sent} of ${waModal.total} WhatsApp message(s)${waModal.failed ? ` (${waModal.failed} failed)` : ''}.`
+                    : 'Click "Send via WhatsApp" next to each participant to open WhatsApp with the join link pre-filled (configure Meta Cloud API in Settings for automatic sending).'}
+                </p>
+              </div>
+              <button onClick={() => setWaModal(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">Message Preview</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(waModal.message);
+                    setWaCopied(true);
+                    setTimeout(() => setWaCopied(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
+                >
+                  {waCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {waCopied ? 'Copied!' : 'Copy Message'}
+                </button>
+              </div>
+              <pre className="whitespace-pre-wrap font-sans text-xs text-slate-700 leading-relaxed">{waModal.message}</pre>
+            </div>
+
+            <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+              {waModal.invites.map((inv) => (
+                <div
+                  key={inv.user_id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-[#f8f9fc] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-bold text-slate-900">
+                      {inv.name} <span className="text-[10px] font-semibold text-slate-400">({inv.org_role})</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {inv.phone ? `+${inv.phone}` : 'No WhatsApp number saved'}
+                      {inv.error ? ` · ${inv.error}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {inv.status === 'sent' ? (
+                      <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-[10px] font-bold text-emerald-800">
+                        Sent ✓
+                      </span>
+                    ) : inv.status === 'failed' ? (
+                      <span className="rounded-full bg-rose-100 px-2.5 py-1 text-[10px] font-bold text-rose-700">
+                        Failed
+                      </span>
+                    ) : inv.status === 'no_phone' ? (
+                      <span className="rounded-full bg-amber-100 px-2.5 py-1 text-[10px] font-bold text-amber-800">
+                        Add Phone
+                      </span>
+                    ) : null}
+                    <a
+                      href={inv.wa_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+                    >
+                      <MessageCircle className="h-3 w-3" /> {inv.phone ? 'Send via WhatsApp' : 'Share'}
+                    </a>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setWaModal(null)}
+                className="rounded-full bg-slate-900 px-5 py-2 text-xs font-bold text-white hover:bg-slate-800"
+              >
+                Done
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

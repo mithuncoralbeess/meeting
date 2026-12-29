@@ -1,5 +1,27 @@
 import { db } from './db.mjs';
 
+export function isSuperAdmin(user) {
+  return Boolean(user && user.org_role === 'GM');
+}
+
+export function isExecutiveRole(user) {
+  return Boolean(user && ['Board', 'GM', 'Coordinator'].includes(user.org_role));
+}
+
+export function isDepartmentHeadOf(user, departmentId) {
+  if (!user || !departmentId) return false;
+  if (user.org_role === 'HOD' && user.department_id === departmentId) return true;
+  const dept = db.prepare('SELECT hod_user_id FROM departments WHERE id = ?').get(departmentId);
+  return Boolean(dept && dept.hod_user_id === user.id);
+}
+
+export function isAnyDepartmentHead(user) {
+  if (!user) return false;
+  if (user.org_role === 'HOD') return true;
+  const row = db.prepare('SELECT id FROM departments WHERE hod_user_id = ? LIMIT 1').get(user.id);
+  return Boolean(row);
+}
+
 export function getMeetingParticipantIds(meetingId) {
   return db
     .prepare('SELECT user_id FROM meeting_participants WHERE meeting_id = ?')
@@ -9,31 +31,74 @@ export function getMeetingParticipantIds(meetingId) {
 
 export function canUserAccessMeeting(user, meeting, participantIds = null) {
   if (!user || !meeting) return false;
-  if (user.id === meeting.host_id || user.id === meeting.coordinator_id) return true;
 
-  const invited = participantIds || getMeetingParticipantIds(meeting.id);
-  if (invited.includes(user.id)) return true;
+  // Management / executive roles (Board, GM, Coordinator) have org-wide oversight
+  if (isExecutiveRole(user)) return true;
 
-  // Coordinator has full governance oversight; Board & GM have executive access
-  if (user.org_role === 'Coordinator' || user.org_role === 'GM') return true;
-  if (user.org_role === 'Board') {
-    return meeting.layer === 1 || meeting.layer === 2;
+  // All-Department Heads Only meeting: every Department Head (HOD) can join; regular employees are blocked
+  if (Number(meeting.hod_only) === 1) {
+    return isAnyDepartmentHead(user);
   }
 
-  // HOD: Layer 2 (All-HODs), own dept Layer 3 & Layer 4
-  if (user.org_role === 'HOD') {
-    if (meeting.layer === 2) return true;
-    if ((meeting.layer === 3 || meeting.layer === 4) && meeting.department_id && meeting.department_id === user.department_id) {
-      return true;
+  // GM & HOD 1-on-1 meeting: GM/Executive + ONLY the selected department's Head; regular employees & other depts blocked
+  if (Number(meeting.gm_hod_only) === 1) {
+    if (!isAnyDepartmentHead(user)) return false;
+    if (meeting.department_id) {
+      return isDepartmentHeadOf(user, meeting.department_id);
     }
-    return false;
+    const invited = participantIds || getMeetingParticipantIds(meeting.id);
+    return user.id === meeting.host_id || user.id === meeting.coordinator_id || invited.includes(user.id);
   }
 
-  // Regular Member: Own department's Layer 4 meetings only (unless explicitly invited above)
-  if (meeting.layer === 4 && meeting.department_id && meeting.department_id === user.department_id) {
-    return true;
+  // Strict department isolation: one department cannot view another department's meetings or data
+  if (meeting.department_id) {
+    if (!user.department_id || meeting.department_id !== user.department_id) {
+      return false;
+    }
+    // Department Head (HOD) sees all meetings belonging to their own department
+    if (isDepartmentHeadOf(user, meeting.department_id)) return true;
+    // Employee (Member) sees own department's meetings if host, coordinator, invited, or Layer 4 team meeting
+    if (user.id === meeting.host_id || user.id === meeting.coordinator_id) return true;
+    const invited = participantIds || getMeetingParticipantIds(meeting.id);
+    if (invited.includes(user.id)) return true;
+    return meeting.layer === 4;
   }
+
+  // Meetings without a department (org-wide): only if host, coordinator, or explicitly invited
+  if (user.id === meeting.host_id || user.id === meeting.coordinator_id) return true;
+  const invited = participantIds || getMeetingParticipantIds(meeting.id);
+  return invited.includes(user.id);
+}
+
+export function canUserAccessAction(user, action) {
+  if (!user || !action) return false;
+
+  // Management / executive roles (Board, GM, Coordinator) have org-wide oversight
+  if (isExecutiveRole(user)) return true;
+
+  // Assigned employee can view their own assigned task
+  if (action.owner_id === user.id) return true;
+
+  // Owner's department head (HOD) can view tasks assigned within their own department
+  const ownerDeptId = action.owner?.department_id || null;
+  if (ownerDeptId && isDepartmentHeadOf(user, ownerDeptId)) return true;
+
+  // Strict isolation: coworkers and other departments cannot see this task
   return false;
+}
+
+export function getVisibleUsersFor(user, allUsers) {
+  if (!user) return [];
+  if (isExecutiveRole(user)) return allUsers;
+  if (!user.department_id) return allUsers.filter((u) => u.id === user.id);
+  return allUsers.filter((u) => u.department_id === user.department_id || u.id === user.id);
+}
+
+export function getVisibleDepartmentsFor(user, allDepartments) {
+  if (!user) return [];
+  if (isExecutiveRole(user)) return allDepartments;
+  if (!user.department_id) return [];
+  return allDepartments.filter((d) => d.id === user.department_id);
 }
 
 export function computeNextOccurrenceIso(scheduledAtIso, recurrence) {

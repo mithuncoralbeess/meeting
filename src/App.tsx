@@ -487,32 +487,39 @@ export default function App() {
                 <div className="mb-2 border-b border-slate-100 pb-2.5">
                   <div className="text-xs font-bold text-slate-900">{currentUser.name}</div>
                   <div className="text-[11px] text-[#2563eb] font-medium">{currentUser.title}</div>
+                  {currentUser.department_name && (
+                    <div className="text-[10px] text-slate-400">{currentUser.department_name}</div>
+                  )}
                 </div>
-                <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Switch Active User / Role
-                </div>
-                <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
-                  {users.map((u) => (
-                    <button
-                      key={u.id}
-                      onClick={() => handleRoleSwitch(u.id)}
-                      className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition ${
-                        u.id === currentUser.id
-                          ? 'bg-blue-50 text-[#2563eb] font-bold'
-                          : 'text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <UserAvatar user={u} size="xs" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate">{u.name}</div>
-                        <div className="truncate text-[10px] text-slate-400">{u.title}</div>
-                      </div>
-                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[9px] font-bold text-slate-600">
-                        {u.org_role}
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                {['Board', 'GM', 'Coordinator'].includes(currentUser.org_role) && (
+                  <>
+                    <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Switch Active User / Role
+                    </div>
+                    <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+                      {users.map((u) => (
+                        <button
+                          key={u.id}
+                          onClick={() => handleRoleSwitch(u.id)}
+                          className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition ${
+                            u.id === currentUser.id
+                              ? 'bg-blue-50 text-[#2563eb] font-bold'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <UserAvatar user={u} size="xs" />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{u.name}</div>
+                            <div className="truncate text-[10px] text-slate-400">{u.title}</div>
+                          </div>
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[9px] font-bold text-slate-600">
+                            {u.org_role}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
                 <div className="mt-2.5 border-t border-slate-100 pt-2">
                   <button
                     onClick={handleSignOut}
@@ -622,6 +629,7 @@ export default function App() {
           )}
           {nav === 'settings' && (
             <OrgSettingsPage
+              currentUser={currentUser}
               users={users}
               departments={departments}
               settings={settings}

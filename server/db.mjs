@@ -22,9 +22,37 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA cache_size = -16000;');
+db.exec('PRAGMA temp_store = MEMORY;');
 
 export function hashPassword(password) {
-  return crypto.createHash('sha256').update(`meetgov_salt:${password}`).digest('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password, storedHash) {
+  if (!storedHash || typeof storedHash !== 'string') {
+    return { valid: false, needsRehash: false };
+  }
+  const pwd = String(password || '');
+  if (storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3) return { valid: false, needsRehash: false };
+    const [, salt, hexHash] = parts;
+    const expected = Buffer.from(hexHash, 'hex');
+    const actual = crypto.scryptSync(pwd, salt, expected.length);
+    const valid = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    return { valid, needsRehash: false };
+  }
+  // Legacy single-pass SHA-256 fallback (auto-upgraded to scrypt on next successful login)
+  const legacyHash = crypto.createHash('sha256').update(`meetgov_salt:${pwd}`).digest('hex');
+  const a = Buffer.from(legacyHash, 'hex');
+  const b = Buffer.from(storedHash, 'hex');
+  const valid = a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+  return { valid, needsRehash: valid };
 }
 
 export function initSchema() {
@@ -46,7 +74,8 @@ export function initSchema() {
       department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
       manager_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       avatar_color TEXT NOT NULL DEFAULT '#0E72ED',
-      avatar_url TEXT
+      avatar_url TEXT,
+      phone TEXT DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS org_settings (
@@ -61,6 +90,11 @@ export function initSchema() {
       turn_username TEXT DEFAULT '',
       turn_credential TEXT DEFAULT '',
       gemini_api_key TEXT DEFAULT '',
+      whatsapp_enabled INTEGER NOT NULL DEFAULT 0,
+      whatsapp_phone_number_id TEXT DEFAULT '',
+      whatsapp_access_token TEXT DEFAULT '',
+      whatsapp_default_country_code TEXT DEFAULT '91',
+      public_app_url TEXT DEFAULT '',
       kpi_on_time_target REAL NOT NULL DEFAULT 85,
       kpi_overdue_target REAL NOT NULL DEFAULT 10,
       kpi_avg_days_overdue_target REAL NOT NULL DEFAULT 7,
@@ -75,6 +109,8 @@ export function initSchema() {
       department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
       cadence TEXT NOT NULL,
       recurrence TEXT NOT NULL DEFAULT 'None' CHECK(recurrence IN ('None','Weekly','Twice Monthly','Monthly')),
+      hod_only INTEGER NOT NULL DEFAULT 0,
+      gm_hod_only INTEGER NOT NULL DEFAULT 0,
       next_meeting_id TEXT,
       scheduled_at TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Scheduled' CHECK(status IN ('Scheduled','In Progress','Ended')),
@@ -233,10 +269,41 @@ export function initSchema() {
   try { db.exec("ALTER TABLE org_settings ADD COLUMN turn_credential TEXT DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE org_settings ADD COLUMN gemini_api_key TEXT DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE meetings ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'None'"); } catch {}
+  try { db.exec('ALTER TABLE meetings ADD COLUMN hod_only INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec('ALTER TABLE meetings ADD COLUMN gm_hod_only INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE meetings ADD COLUMN next_meeting_id TEXT'); } catch {}
   try { db.exec("ALTER TABLE meeting_recordings ADD COLUMN transcript TEXT DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE meeting_recordings ADD COLUMN ai_summary TEXT DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE meeting_recordings ADD COLUMN ai_suggestions_json TEXT DEFAULT '{}'"); } catch {}
+  try { db.exec("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''"); } catch {}
+  try { db.exec('ALTER TABLE org_settings ADD COLUMN whatsapp_enabled INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN whatsapp_phone_number_id TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN whatsapp_access_token TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN whatsapp_default_country_code TEXT DEFAULT '91'"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN public_app_url TEXT DEFAULT ''"); } catch {}
+
+  // Performance indexes for hot lookup, RBAC isolation, and dashboard queries
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_users_dept ON users(department_id);
+    CREATE INDEX IF NOT EXISTS idx_users_role ON users(org_role);
+    CREATE INDEX IF NOT EXISTS idx_meetings_dept_sched ON meetings(department_id, scheduled_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_meetings_status ON meetings(status);
+    CREATE INDEX IF NOT EXISTS idx_meetings_layer ON meetings(layer);
+    CREATE INDEX IF NOT EXISTS idx_mtg_participants_user ON meeting_participants(user_id);
+    CREATE INDEX IF NOT EXISTS idx_mtg_notes_meeting ON meeting_notes(meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_mtg_recordings_meeting ON meeting_recordings(meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_mtg_attendance_meeting ON meeting_attendance(meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_actions_owner_status ON action_points(owner_id, status);
+    CREATE INDEX IF NOT EXISTS idx_actions_meeting ON action_points(meeting_id);
+    CREATE INDEX IF NOT EXISTS idx_actions_status ON action_points(status);
+    CREATE INDEX IF NOT EXISTS idx_actions_parent ON action_points(parent_action_id);
+    CREATE INDEX IF NOT EXISTS idx_progress_logs_action ON progress_logs(action_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_evidence_action ON completion_evidence(action_id);
+    CREATE INDEX IF NOT EXISTS idx_extensions_action_status ON extension_requests(action_id, status);
+    CREATE INDEX IF NOT EXISTS idx_extensions_approver_status ON extension_requests(approver_id, status);
+    CREATE INDEX IF NOT EXISTS idx_notifications_created ON notification_events(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id, created_at DESC);
+  `);
 }
 
 export { UPLOADS_DIR };

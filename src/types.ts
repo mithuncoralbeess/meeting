@@ -28,6 +28,7 @@ export interface User {
   manager_id: string | null;
   avatar_color: string;
   avatar_url?: string | null;
+  phone?: string;
 }
 
 export interface OrgSettings {
@@ -42,6 +43,11 @@ export interface OrgSettings {
   turn_username?: string;
   turn_credential?: string;
   gemini_api_key?: string;
+  whatsapp_enabled?: number | boolean;
+  whatsapp_phone_number_id?: string;
+  whatsapp_access_token?: string;
+  whatsapp_default_country_code?: string;
+  public_app_url?: string;
   kpi_on_time_target: number;
   kpi_overdue_target: number;
   kpi_avg_days_overdue_target: number;
@@ -220,6 +226,8 @@ export interface Meeting {
   department?: Department | null;
   cadence: string;
   recurrence?: 'None' | 'Weekly' | 'Twice Monthly' | 'Monthly';
+  hod_only?: number | boolean;
+  gm_hod_only?: number | boolean;
   next_meeting_id?: string | null;
   scheduled_at: string;
   status: 'Scheduled' | 'In Progress' | 'Ended';

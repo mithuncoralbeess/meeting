@@ -90,7 +90,7 @@ function broadcastToModerators(room, meeting, payload) {
 }
 
 export function attachSignaling(httpServer) {
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024 });
 
   wss.on('connection', (ws, req) => {
     const peerId = `peer-${crypto.randomBytes(5).toString('hex')}`;
@@ -193,14 +193,16 @@ export function attachSignaling(httpServer) {
           return;
         }
 
-        const resolvedUserId = authedUserId || msg.user?.id;
-        const dbUser = resolvedUserId
-          ? db
-              .prepare(
-                'SELECT id, name, title, org_role, department_id, avatar_color, avatar_url FROM users WHERE id = ?'
-              )
-              .get(resolvedUserId)
-          : null;
+        const resolvedUserId = authedUserId;
+        if (!resolvedUserId) {
+          sendJson(ws, { type: 'error', message: 'Authentication required to join this meeting.' });
+          return;
+        }
+        const dbUser = db
+          .prepare(
+            'SELECT id, name, title, org_role, department_id, avatar_color, avatar_url FROM users WHERE id = ?'
+          )
+          .get(resolvedUserId);
 
         if (!dbUser || !canUserAccessMeeting(dbUser, meeting)) {
           sendJson(ws, { type: 'error', message: 'You do not have permission to join this private meeting.' });
@@ -415,6 +417,7 @@ export function attachSignaling(httpServer) {
           created_at: new Date().toISOString(),
         };
         room.chat.push(entry);
+        if (room.chat.length > 100) room.chat.splice(0, room.chat.length - 100);
         if (room.chat.length > 100) room.chat.shift();
         broadcastRoomEvent(joinedMeetingId, { type: 'chat-message', message: entry });
         return;
