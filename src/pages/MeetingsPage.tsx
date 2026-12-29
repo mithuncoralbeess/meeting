@@ -250,92 +250,100 @@ export function MeetingsPage({
             setDetail(null);
             setShowEndBox(false);
           }}
-          className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 hover:text-slate-900"
+          className="btn-tactile inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-600 shadow-2xs hover:bg-slate-50 hover:text-slate-900"
         >
-          <ArrowLeft className="h-4 w-4" /> Back to All 4-Layer Meetings
+          <ArrowLeft className="h-3.5 w-3.5" /> Back to Meetings
         </button>
 
-        {/* Meeting Header Banner */}
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
+        {/* Redesigned Executive Meeting Header Card */}
+        <div className="overflow-hidden rounded-[26px] border border-slate-200/70 bg-white shadow-[0_6px_28px_rgba(15,23,42,0.04)]">
+          {/* Subtle top status accent line */}
+          <div
+            className={`h-1.5 w-full ${
+              isLive
+                ? 'bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-500'
+                : isEnded
+                ? 'bg-gradient-to-r from-slate-300 via-slate-200 to-slate-300'
+                : 'bg-gradient-to-r from-[#0E72ED] via-[#3b82f6] to-[#0E72ED]'
+            }`}
+          />
+
+          {/* Main Info + Primary Action Row */}
+          <div className="flex flex-col gap-5 p-6 lg:flex-row lg:items-center lg:justify-between">
+            <div className="min-w-0 space-y-2.5">
+              {/* All status/type/recurrence pills neatly in one row */}
+              <div className="flex flex-wrap items-center gap-1.5">
                 <LayerBadge layer={meeting.layer} />
                 <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
                     isLive
-                      ? 'bg-emerald-100 text-emerald-800'
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80'
                       : isEnded
-                      ? 'bg-slate-200 text-slate-700'
-                      : 'bg-sky-100 text-sky-800'
+                      ? 'bg-slate-100 text-slate-600'
+                      : 'bg-sky-50 text-sky-700 border border-sky-200/80'
                   }`}
                 >
-                  {isLive && <span className="h-2 w-2 rounded-full bg-emerald-600 animate-pulse" />}
-                  {isLive ? 'LIVE · In Progress' : isEnded ? 'Ended · Notes & Tasks Archived Below' : 'Scheduled'}
+                  {isLive && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />}
+                  {isLive ? 'LIVE · In Progress' : isEnded ? 'Ended · Archived' : 'Scheduled'}
                 </span>
                 {meeting.agenda_published_at ? (
-                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 border border-emerald-200">
-                    Agenda Circulated {meeting.published_on_time_24h ? '(≥24h SOP Met)' : ''}
+                  <span className="rounded-full bg-emerald-50/70 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 border border-emerald-200/70">
+                    Agenda Circulated {meeting.published_on_time_24h ? '· ≥24h SOP' : ''}
                   </span>
                 ) : (
-                  <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800 border border-amber-200">
-                    Agenda Draft (Not Published Yet)
+                  <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 border border-amber-200/80">
+                    Draft Agenda
                   </span>
                 )}
-              </div>
-
-              <h1 className="mt-2 text-xl font-bold text-slate-900">{meeting.title}</h1>
-              <div className="mt-1.5 flex flex-wrap items-center gap-4 text-xs text-slate-500">
-                <span className="flex items-center gap-1">
-                  <Calendar className="h-3.5 w-3.5" /> {new Date(meeting.scheduled_at).toLocaleString()} ({meeting.cadence})
-                </span>
-                <span>
-                  Host / Chair: <strong className="text-slate-800">{meeting.host?.name}</strong>
-                </span>
-                <span>
-                  Coordinator: <strong className="text-slate-800">{meeting.coordinator?.name}</strong>
-                </span>
+                {meeting.recurrence && meeting.recurrence !== 'None' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-0.5 text-[11px] font-bold text-[#0E72ED]">
+                    <Repeat className="h-3 w-3" /> {meeting.recurrence}
+                  </span>
+                )}
                 {Boolean(meeting.hod_only) && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 font-bold text-amber-800">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-800">
                     All Department Heads Only
                   </span>
                 )}
                 {Boolean(meeting.gm_hod_only) && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2.5 py-0.5 font-bold text-violet-800">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2.5 py-0.5 text-[11px] font-bold text-violet-800">
                     GM &amp; HOD Only
                   </span>
                 )}
-                {meeting.recurrence && meeting.recurrence !== 'None' && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-0.5 font-bold text-[#0E72ED]">
-                    <Repeat className="h-3 w-3" /> Repeats {meeting.recurrence}
-                  </span>
-                )}
               </div>
-              {meeting.participants && meeting.participants.length > 0 && (
-                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                  <span>Invited:</span>
-                  {meeting.participants.map((p) => (
-                    <span
-                      key={p.id}
-                      className="inline-flex items-center gap-1 rounded-full bg-[#f3f5fa] px-2.5 py-0.5 text-[11px] font-semibold text-slate-700"
-                    >
-                      <UserAvatar user={p} size="xs" /> {p.name}
-                    </span>
-                  ))}
-                </div>
-              )}
+
+              <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
+                {meeting.title}
+              </h1>
+
+              {/* Clean metadata strip */}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-500">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                  <Calendar className="h-3.5 w-3.5 text-slate-400" />
+                  {new Date(meeting.scheduled_at).toLocaleString()}
+                  <span className="text-slate-400">({meeting.cadence})</span>
+                </span>
+                <span className="hidden h-3 w-px bg-slate-200 sm:inline-block" />
+                <span>
+                  Host: <strong className="font-bold text-slate-800">{meeting.host?.name}</strong>
+                </span>
+                <span className="hidden h-3 w-px bg-slate-200 sm:inline-block" />
+                <span>
+                  Coordinator: <strong className="font-bold text-slate-800">{meeting.coordinator?.name}</strong>
+                </span>
+              </div>
             </div>
 
-            {/* Host & Video Call Controls */}
-            <div className="flex flex-wrap items-center gap-2">
+            {/* Primary Actions Only (clean hierarchy, never wraps awkwardly) */}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               {!isEnded && (
                 <>
                   <button
                     onClick={() => setInVideoCall(true)}
-                    className="btn-tactile inline-flex items-center gap-2 rounded-xl bg-[#0E72ED] px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#2681F2] transition"
+                    className="btn-tactile inline-flex items-center gap-2 rounded-full bg-[#0E72ED] px-5 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_18px_rgba(14,114,237,0.28)] hover:bg-[#2681F2] transition"
                   >
                     <Video className="h-4 w-4" />
-                    {isLive ? 'Join Live Video Call' : isHostOrCoord ? 'Start Video Call as Host' : 'Join Video Call'}
+                    {isLive ? 'Join Live Call' : isHostOrCoord ? 'Start Video Call' : 'Join Video Call'}
                   </button>
                   <button
                     disabled={busy}
@@ -352,65 +360,96 @@ export function MeetingsPage({
                         setBusy(false);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                    className="btn-tactile inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
                   >
                     <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Invite
                   </button>
-                  <button
-                    onClick={() => {
-                      navigator.clipboard?.writeText(`${window.location.origin}/?meeting=${meeting.id}`);
-                      setCopiedId(meeting.id);
-                      setTimeout(() => setCopiedId(null), 2000);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                  >
-                    {copiedId === meeting.id ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copiedId === meeting.id ? 'Invite Link Copied!' : 'Copy Call Link'}
-                  </button>
                 </>
-              )}
-              <a
-                href={`/api/meetings/${meeting.id}/calendar.ics`}
-                download
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <CalendarPlus className="h-3.5 w-3.5 text-[#0E72ED]" /> Add to Calendar (.ics)
-              </a>
-              <a
-                href={`/api/meetings/${meeting.id}/minutes?print=1`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <FileDown className="h-3.5 w-3.5 text-[#0E72ED]" /> Minutes (PDF)
-              </a>
-              {isHostOrCoord && !meeting.agenda_published_at && !isEnded && (
-                <button
-                  disabled={busy}
-                  onClick={() => runMeetingAction(() => api.patch(`/api/meetings/${meeting.id}/agenda`, { publish: true }))}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3.5 py-2 text-xs font-bold text-sky-800 hover:bg-sky-100"
-                >
-                  <Send className="h-4 w-4" /> Publish Agenda (T−24h)
-                </button>
               )}
               {isHostOrCoord && meeting.status === 'Scheduled' && (
                 <button
                   disabled={busy}
                   onClick={() => runMeetingAction(() => api.post(`/api/meetings/${meeting.id}/start`))}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
                 >
-                  <Play className="h-4 w-4" /> Mark Live
+                  <Play className="h-3.5 w-3.5" /> Mark Live
                 </button>
               )}
               {isHostOrCoord && !isEnded && (
                 <button
                   disabled={busy}
                   onClick={() => setShowEndBox((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0E72ED] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#2681F2]"
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-slate-900 px-4 py-2.5 text-xs font-bold text-white hover:bg-slate-800"
                 >
                   <Square className="h-3.5 w-3.5" /> End Meeting
                 </button>
               )}
+            </div>
+          </div>
+
+          {/* Secondary Utility Footer Bar: Invited Users + Quiet Tool Actions */}
+          <div className="flex flex-col gap-3 border-t border-slate-100 bg-[#f8f9fc]/80 px-6 py-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {meeting.participants && meeting.participants.length > 0 ? (
+                <>
+                  <span className="mr-1 text-[10.5px] font-bold uppercase tracking-wider text-slate-400">
+                    Invited ({meeting.participants.length})
+                  </span>
+                  {meeting.participants.map((p) => (
+                    <span
+                      key={p.id}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/70 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 shadow-2xs"
+                    >
+                      <UserAvatar user={p} size="xs" /> {p.name}
+                    </span>
+                  ))}
+                </>
+              ) : (
+                <span className="text-[11px] font-medium text-slate-400">
+                  Open to authorized department members
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {!isEnded && (
+                <button
+                  onClick={() => {
+                    navigator.clipboard?.writeText(`${window.location.origin}/?meeting=${meeting.id}`);
+                    setCopiedId(meeting.id);
+                    setTimeout(() => setCopiedId(null), 2000);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:border-slate-300 hover:text-slate-900"
+                >
+                  {copiedId === meeting.id ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedId === meeting.id ? 'Copied!' : 'Copy Link'}
+                </button>
+              )}
+              <a
+                href={`/api/meetings/${meeting.id}/calendar.ics`}
+                download
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:border-slate-300 hover:text-slate-900"
+              >
+                <CalendarPlus className="h-3.5 w-3.5 text-[#0E72ED]" /> Calendar
+              </a>
+              <a
+                href={`/api/meetings/${meeting.id}/minutes?print=1`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:border-slate-300 hover:text-slate-900"
+              >
+                <FileDown className="h-3.5 w-3.5 text-[#0E72ED]" /> PDF Minutes
+              </a>
+              {isHostOrCoord && !meeting.agenda_published_at && !isEnded && (
+                <button
+                  disabled={busy}
+                  onClick={() => runMeetingAction(() => api.patch(`/api/meetings/${meeting.id}/agenda`, { publish: true }))}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-700 hover:bg-sky-100"
+                >
+                  <Send className="h-3.5 w-3.5" /> Publish Agenda
+                </button>
+              )}
+              <span className="mx-0.5 hidden h-4 w-px bg-slate-200 sm:inline-block" />
               <button
                 disabled={busy}
                 onClick={async () => {
@@ -422,7 +461,7 @@ export function MeetingsPage({
                   onChanged();
                 }}
                 title="Delete meeting"
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-[#ef4444] hover:bg-rose-100"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold text-slate-400 hover:bg-rose-50 hover:text-[#ef4444] transition"
               >
                 <Trash2 className="h-3.5 w-3.5" /> Delete
               </button>
@@ -430,7 +469,7 @@ export function MeetingsPage({
           </div>
 
           {error && (
-            <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700">
+            <div className="mx-6 mb-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700">
               {error}
             </div>
           )}

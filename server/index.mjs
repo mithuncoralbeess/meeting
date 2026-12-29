@@ -355,10 +355,13 @@ app.post('/api/setup', (req, res) => {
   if (existingUsers > 0) {
     return res.status(400).json({ error: 'Workspace is already initialized.' });
   }
-  const { org_name, workweek = 'SUN_THU', department_name, name, email, password, title, org_role = 'Coordinator' } =
+  const { org_name, workweek = 'SUN_THU', department_name, name, email, password, title, org_role = 'GM' } =
     req.body || {};
   if (!org_name?.trim() || !name?.trim() || !email?.trim()) {
     return res.status(400).json({ error: 'Organization name, your name, and email are required.' });
+  }
+  if (IS_PROD && (!password || String(password).trim().length < 6)) {
+    return res.status(400).json({ error: 'Please set a password (at least 6 characters).' });
   }
 
   db.prepare(`
@@ -567,9 +570,13 @@ app.delete('/api/users/:id', requireSuperAdmin, (req, res) => {
 
 app.get('/api/auth/config', (_req, res) => {
   const s = getSettings();
+  const departments = db
+    .prepare("SELECT id, name FROM departments WHERE code != 'MANAGE' ORDER BY name ASC")
+    .all();
   res.json({
     google_client_id: getGoogleClientId(),
     google_allowed_domain: s.google_allowed_domain || '',
+    departments,
   });
 });
 
@@ -706,6 +713,61 @@ app.post('/api/auth/login', authRateLimit, (req, res) => {
   const { password_hash, ...safeUser } = row;
   setSessionCookie(res, safeUser.id);
   res.json({ user: safeUser });
+});
+
+app.post('/api/auth/signup', authRateLimit, (req, res) => {
+  const { name, email, password, title, phone = '', department_id = '' } = req.body || {};
+  if (!name?.trim() || !email?.trim() || !password) {
+    return res.status(400).json({ error: 'Name, email, and password are required.' });
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  }
+  const existing = db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(cleanEmail);
+  if (existing) {
+    return res.status(400).json({ error: 'An account with this email already exists. Please sign in instead.' });
+  }
+
+  // Strictly assign lowest-privilege Member role on self-signup (never accept role from client)
+  let resolvedDeptId = null;
+  let managerId = null;
+  if (department_id) {
+    const dept = db.prepare("SELECT id, hod_user_id FROM departments WHERE id = ? AND code != 'MANAGE'").get(department_id);
+    if (dept) {
+      resolvedDeptId = dept.id;
+      managerId = dept.hod_user_id || null;
+    }
+  }
+
+  const palette = ['#0E72ED', '#0d9488', '#7c3aed', '#d97706', '#059669', '#db2777', '#0284c7'];
+  const color = palette[Math.floor(Math.random() * palette.length)];
+  const userId = uid('u');
+
+  db.prepare(`
+    INSERT INTO users (id, name, email, password_hash, title, org_role, department_id, manager_id, avatar_color, phone)
+    VALUES (?, ?, ?, ?, ?, 'Member', ?, ?, ?, ?)
+  `).run(
+    userId,
+    name.trim(),
+    cleanEmail,
+    hashPassword(String(password)),
+    title?.trim() || 'Team Member',
+    resolvedDeptId,
+    managerId,
+    color,
+    String(phone || '').trim()
+  );
+
+  logAudit('user', userId, userId, 'self_signup', { department_id: resolvedDeptId });
+  setSessionCookie(res, userId);
+  const safeUser = db
+    .prepare('SELECT id, name, email, title, org_role, department_id, manager_id, avatar_color, avatar_url, phone FROM users WHERE id = ?')
+    .get(userId);
+  res.status(201).json({ user: safeUser });
 });
 
 app.post('/api/auth/logout', (_req, res) => {

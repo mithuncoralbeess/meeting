@@ -84,16 +84,36 @@ export default function App() {
   const [setupName, setSetupName] = useState('');
   const [setupEmail, setSetupEmail] = useState('');
   const [setupTitle, setSetupTitle] = useState('Meeting Coordinator');
-  const [setupRole, setSetupRole] = useState<'Board' | 'GM' | 'Coordinator' | 'HOD' | 'Member'>('Coordinator');
+  const [setupRole, setSetupRole] = useState<'Board' | 'GM' | 'Coordinator' | 'HOD' | 'Member'>('GM');
+  const [setupPassword, setSetupPassword] = useState('');
   const [setupWorkweek, setSetupWorkweek] = useState<'SUN_THU' | 'MON_FRI'>('SUN_THU');
   const [setupBusy, setSetupBusy] = useState(false);
   const [setupErr, setSetupErr] = useState('');
 
-  // Standard email/password Sign In state
+  // Standard email/password Sign In & Sign Up state
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [signupName, setSignupName] = useState('');
+  const [signupTitle, setSignupTitle] = useState('');
+  const [signupPhone, setSignupPhone] = useState('');
+  const [signupDeptId, setSignupDeptId] = useState('');
+  const [publicDepts, setPublicDepts] = useState<{ id: string; name: string }[]>([]);
   const [loginErr, setLoginErr] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
+
+  useEffect(() => {
+    if (boot?.needsAuth && authMode === 'signup' && publicDepts.length === 0) {
+      api
+        .get<{ departments?: { id: string; name: string }[] }>('/api/auth/config')
+        .then((res) => {
+          const list = res.departments || [];
+          setPublicDepts(list);
+          if (!signupDeptId && list[0]?.id) setSignupDeptId(list[0].id);
+        })
+        .catch(() => {});
+    }
+  }, [boot?.needsAuth, authMode, publicDepts.length, signupDeptId]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -179,6 +199,7 @@ export default function App() {
                 email: setupEmail,
                 title: setupTitle,
                 org_role: setupRole,
+                password: setupPassword,
                 workweek: setupWorkweek,
               });
               bump();
@@ -287,6 +308,18 @@ export default function App() {
               </select>
             </div>
             <div>
+              <label className="text-xs font-bold text-slate-700">Password</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={setupPassword}
+                onChange={(e) => setSetupPassword(e.target.value)}
+                placeholder="At least 6 characters"
+                className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div>
               <label className="text-xs font-bold text-slate-700">Workweek</label>
               <select
                 value={setupWorkweek}
@@ -321,8 +354,9 @@ export default function App() {
     );
   }
 
-  // Sign-In Screen (Google Sign-In + Email/Password)
+  // Sign-In / Sign-Up Screen (Google Sign-In + Email/Password)
   if (boot.needsAuth) {
+    const isSignup = authMode === 'signup';
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#f4f6fc] p-6">
         <div className="w-full max-w-md rounded-[28px] bg-white p-8 shadow-[0_12px_40px_rgba(15,23,42,0.06)] space-y-5">
@@ -331,10 +365,14 @@ export default function App() {
               <Users className="h-6 w-6" />
             </div>
             <h1 className="mt-3 text-xl font-extrabold text-slate-900">
-              Sign in to {boot.settings?.org_name || 'MeetGov'}
+              {isSignup
+                ? `Create your ${boot.settings?.org_name || 'MeetGov'} account`
+                : `Sign in to ${boot.settings?.org_name || 'MeetGov'}`}
             </h1>
             <p className="mt-1 text-xs text-slate-500">
-              Continue with Google or sign in with your work email and password.
+              {isSignup
+                ? 'Join your department workspace to attend meetings and track tasks.'
+                : 'Continue with Google or sign in with your work email and password.'}
             </p>
           </div>
 
@@ -344,18 +382,22 @@ export default function App() {
             </div>
           )}
 
-          <GoogleSignInButton
-            googleClientId={boot.googleClientId || ''}
-            onSuccess={() => bump()}
-            onError={(msg) => setLoginErr(msg)}
-            onClientIdSaved={bump}
-          />
+          {!isSignup && (
+            <>
+              <GoogleSignInButton
+                googleClientId={boot.googleClientId || ''}
+                onSuccess={() => bump()}
+                onError={(msg) => setLoginErr(msg)}
+                onClientIdSaved={bump}
+              />
 
-          <div className="flex items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            <span className="h-px flex-1 bg-slate-200" />
-            or sign in with email
-            <span className="h-px flex-1 bg-slate-200" />
-          </div>
+              <div className="flex items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                <span className="h-px flex-1 bg-slate-200" />
+                or sign in with email
+                <span className="h-px flex-1 bg-slate-200" />
+              </div>
+            </>
+          )}
 
           <form
             onSubmit={async (e) => {
@@ -363,10 +405,24 @@ export default function App() {
               setLoginBusy(true);
               setLoginErr('');
               try {
-                await api.post('/api/auth/login', {
-                  email: loginEmail,
-                  password: loginPassword,
-                });
+                if (isSignup) {
+                  await api.post('/api/auth/signup', {
+                    name: signupName,
+                    email: loginEmail,
+                    password: loginPassword,
+                    title: signupTitle,
+                    phone: signupPhone,
+                    department_id: signupDeptId,
+                  });
+                  setSignupName('');
+                  setSignupTitle('');
+                  setSignupPhone('');
+                } else {
+                  await api.post('/api/auth/login', {
+                    email: loginEmail,
+                    password: loginPassword,
+                  });
+                }
                 setLoginPassword('');
                 bump();
               } catch (err: any) {
@@ -377,6 +433,18 @@ export default function App() {
             }}
             className="space-y-3.5"
           >
+            {isSignup && (
+              <div>
+                <label className="text-xs font-bold text-slate-700">Full Name</label>
+                <input
+                  required
+                  value={signupName}
+                  onChange={(e) => setSignupName(e.target.value)}
+                  placeholder="Your full name"
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+                />
+              </div>
+            )}
             <div>
               <label className="text-xs font-bold text-slate-700">Email Address</label>
               <input
@@ -389,23 +457,102 @@ export default function App() {
               />
             </div>
             <div>
-              <label className="text-xs font-bold text-slate-700">Password (Optional if none set)</label>
+              <label className="text-xs font-bold text-slate-700">Password</label>
               <input
                 type="password"
+                required={isSignup}
+                minLength={isSignup ? 6 : undefined}
                 value={loginPassword}
                 onChange={(e) => setLoginPassword(e.target.value)}
-                placeholder="Enter password (if set)"
+                placeholder={isSignup ? 'At least 6 characters' : 'Enter your password'}
                 className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
               />
             </div>
+            {isSignup && (
+              <>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="text-xs font-bold text-slate-700">Department</label>
+                    <select
+                      value={signupDeptId}
+                      onChange={(e) => setSignupDeptId(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+                    >
+                      <option value="">Select department…</option>
+                      {publicDepts.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-xs font-bold text-slate-700">Job Title (Optional)</label>
+                    <input
+                      value={signupTitle}
+                      onChange={(e) => setSignupTitle(e.target.value)}
+                      placeholder="e.g., Executive"
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700">WhatsApp Number (Optional)</label>
+                  <input
+                    value={signupPhone}
+                    onChange={(e) => setSignupPhone(e.target.value)}
+                    placeholder="e.g., 9876543210"
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+                  />
+                </div>
+              </>
+            )}
             <button
               type="submit"
               disabled={loginBusy}
               className="btn-tactile w-full rounded-full bg-[#0E72ED] py-3 text-sm font-bold text-white shadow-md hover:bg-[#2681F2] disabled:opacity-50"
             >
-              {loginBusy ? 'Signing in...' : 'Sign In'}
+              {loginBusy
+                ? isSignup
+                  ? 'Creating account...'
+                  : 'Signing in...'
+                : isSignup
+                ? 'Create Account'
+                : 'Sign In'}
             </button>
           </form>
+
+          <div className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500">
+            {isSignup ? (
+              <>
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setLoginErr('');
+                  }}
+                  className="font-bold text-[#0E72ED] hover:underline"
+                >
+                  Sign in
+                </button>
+              </>
+            ) : (
+              <>
+                Don&apos;t have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setLoginErr('');
+                  }}
+                  className="font-bold text-[#0E72ED] hover:underline"
+                >
+                  Sign up
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
     );
