@@ -186,75 +186,187 @@ export function DashboardPage({ departments, refreshKey, onSelectAction }: Props
       {/* QUARTERLY KPI TREND CHARTS (FOR BOARD REVIEWS) */}
       {trends && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {/* Dual-Line On-Time Closure vs Overdue Rate Chart */}
-          <div className="lg:col-span-2 rounded-[22px] bg-[#f8f9fc] p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          {/* Smooth Area + Line On-Time Closure vs Overdue Rate Chart */}
+          <div className="lg:col-span-2 rounded-[24px] border border-slate-200/70 bg-white p-6 shadow-[0_4px_24px_rgba(15,23,42,0.04)] flex flex-col justify-between gap-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h2 className="text-sm font-extrabold text-slate-900">Quarterly KPI Trend (Month-over-Month)</h2>
-                <p className="text-xs text-slate-400">On-Time Closure Rate vs. Overdue Rate for Board reviews</p>
+                <h2 className="text-[15px] font-extrabold tracking-tight text-slate-900">
+                  Quarterly KPI Trend
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Month-over-month On-Time Closure vs. Overdue Rate
+                </p>
               </div>
-              <div className="flex items-center gap-3 text-[11px] font-semibold">
-                <span className="inline-flex items-center gap-1.5 text-emerald-700">
-                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> On-Time % (Goal ≥ {trends.targets.on_time_closure}%)
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200/70 px-3 py-1 text-emerald-700">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                  On-Time % · Goal ≥ {trends.targets.on_time_closure}%
                 </span>
-                <span className="inline-flex items-center gap-1.5 text-[#ef4444]">
-                  <span className="h-2.5 w-2.5 rounded-full bg-[#ef4444]" /> Overdue % (Goal &lt; {trends.targets.overdue_rate}%)
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 border border-rose-200/70 px-3 py-1 text-rose-600">
+                  <span className="h-2 w-2 rounded-full bg-rose-500" />
+                  Overdue % · Goal &lt; {trends.targets.overdue_rate}%
                 </span>
               </div>
             </div>
+
             <QuarterlyTrendSvg months={trends.months} targets={trends.targets} />
+
+            {trends.months.length > 0 && (() => {
+              const latest = trends.months[trends.months.length - 1];
+              return (
+                <div className="grid grid-cols-2 gap-2.5 border-t border-slate-100 pt-3.5 sm:grid-cols-4">
+                  <div className="rounded-xl bg-slate-50 px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Latest Month</div>
+                    <div className="mt-0.5 text-sm font-extrabold text-slate-900">{latest.label}</div>
+                  </div>
+                  <div className="rounded-xl bg-emerald-50/70 px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700/80">On-Time</div>
+                    <div className="mt-0.5 text-sm font-extrabold text-emerald-700">
+                      {latest.on_time_rate !== null ? `${latest.on_time_rate}%` : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-rose-50/70 px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-rose-600/80">Overdue</div>
+                    <div className="mt-0.5 text-sm font-extrabold text-rose-600">{latest.overdue_rate}%</div>
+                  </div>
+                  <div className="rounded-xl bg-blue-50/70 px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#0E72ED]/80">Activity</div>
+                    <div className="mt-0.5 text-sm font-extrabold text-[#0E72ED]">
+                      {latest.created} new · {latest.closed} done
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Monthly Throughput & Department Breakdown */}
-          <div className="rounded-[22px] bg-[#f8f9fc] p-5 flex flex-col justify-between gap-4">
+          <div className="rounded-[24px] border border-slate-200/70 bg-white p-6 shadow-[0_4px_24px_rgba(15,23,42,0.04)] flex flex-col justify-between gap-4">
             <div>
-              <h2 className="text-sm font-extrabold text-slate-900">Monthly Volume</h2>
-              <p className="text-xs text-slate-400">Tasks created vs. verified closed</p>
-              <div className="mt-3 grid grid-cols-6 gap-2 items-end h-28">
-                {trends.months.map((m) => {
-                  const maxVal = Math.max(1, ...trends.months.map((x) => Math.max(x.created, x.closed)));
-                  const cH = Math.max(6, Math.round((m.created / maxVal) * 86));
-                  const dH = Math.max(6, Math.round((m.closed / maxVal) * 86));
-                  return (
-                    <div key={m.month} className="flex flex-col items-center gap-1">
-                      <div className="flex items-end gap-1 h-22">
-                        <div
-                          title={`Created: ${m.created}`}
-                          className="w-2.5 rounded-t bg-[#0E72ED]/75"
-                          style={{ height: `${cH}%` }}
-                        />
-                        <div
-                          title={`Closed: ${m.closed}`}
-                          className="w-2.5 rounded-t bg-emerald-500"
-                          style={{ height: `${dH}%` }}
-                        />
-                      </div>
-                      <span className="text-[10px] font-semibold text-slate-500">{m.shortLabel}</span>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-[15px] font-extrabold tracking-tight text-slate-900">Monthly Volume</h2>
+                  <p className="mt-0.5 text-xs text-slate-400">Tasks created vs. verified closed</p>
+                </div>
+                <div className="flex items-center gap-2 text-[10px] font-bold text-slate-500">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-[#0E72ED]" /> Created
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" /> Closed
+                  </span>
+                </div>
+              </div>
+
+              {(() => {
+                const maxVal = Math.max(1, ...trends.months.map((x) => Math.max(x.created, x.closed)));
+                return (
+                  <div className="relative mt-5">
+                    {/* Subtle horizontal gridlines */}
+                    <div className="pointer-events-none absolute inset-x-0 top-5 bottom-6 flex flex-col justify-between">
+                      <div className="border-t border-dashed border-slate-100" />
+                      <div className="border-t border-dashed border-slate-100" />
+                      <div className="border-t border-slate-200/80" />
                     </div>
-                  );
-                })}
-              </div>
-              <div className="mt-2 flex items-center gap-4 text-[10px] font-semibold text-slate-500">
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-xs bg-[#0E72ED]" /> Created
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-xs bg-emerald-500" /> Closed
-                </span>
-              </div>
+                    <div className="relative z-10 grid grid-cols-6 gap-2 items-end h-36 pt-5">
+                      {trends.months.map((m) => {
+                        const cPct = m.created > 0 ? Math.max(12, Math.round((m.created / maxVal) * 100)) : 0;
+                        const dPct = m.closed > 0 ? Math.max(12, Math.round((m.closed / maxVal) * 100)) : 0;
+                        return (
+                          <div
+                            key={m.month}
+                            className="group flex flex-col items-center gap-1.5 h-full justify-end"
+                            title={`${m.label} — Created: ${m.created}, Closed: ${m.closed}`}
+                          >
+                            <div className="flex items-end justify-center gap-1 w-full h-24">
+                              <div className="flex flex-col items-center justify-end h-full w-3">
+                                {m.created > 0 && (
+                                  <span className="mb-1 text-[9.5px] font-extrabold text-[#0E72ED]">
+                                    {m.created}
+                                  </span>
+                                )}
+                                <div
+                                  className={`w-full rounded-t-md transition-all duration-300 ${
+                                    m.created > 0
+                                      ? 'bg-gradient-to-t from-[#0E72ED] to-[#4fa0ff] shadow-xs group-hover:brightness-110'
+                                      : 'h-[3px] rounded-full bg-slate-200'
+                                  }`}
+                                  style={m.created > 0 ? { height: `${cPct}%` } : undefined}
+                                />
+                              </div>
+                              <div className="flex flex-col items-center justify-end h-full w-3">
+                                {m.closed > 0 && (
+                                  <span className="mb-1 text-[9.5px] font-extrabold text-emerald-600">
+                                    {m.closed}
+                                  </span>
+                                )}
+                                <div
+                                  className={`w-full rounded-t-md transition-all duration-300 ${
+                                    m.closed > 0
+                                      ? 'bg-gradient-to-t from-emerald-600 to-emerald-400 shadow-xs group-hover:brightness-110'
+                                      : 'h-[3px] rounded-full bg-slate-200'
+                                  }`}
+                                  style={m.closed > 0 ? { height: `${dPct}%` } : undefined}
+                                />
+                              </div>
+                            </div>
+                            <span className="text-[10.5px] font-bold text-slate-400 group-hover:text-slate-700 transition">
+                              {m.shortLabel}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {trends.byDepartment.length > 0 && (
-              <div className="border-t border-slate-200/70 pt-3">
-                <div className="text-[11px] font-bold text-slate-600 mb-2">By Department</div>
-                <div className="space-y-1.5">
+              <div className="border-t border-slate-100 pt-3.5">
+                <div className="flex items-center justify-between mb-2.5">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    By Department
+                  </span>
+                  <span className="text-[10px] font-semibold text-slate-400">On-Time %</span>
+                </div>
+                <div className="space-y-2.5">
                   {trends.byDepartment.slice(0, 4).map((d) => (
-                    <div key={d.department} className="flex items-center justify-between text-xs">
-                      <span className="truncate font-semibold text-slate-700">{d.department}</span>
-                      <span className="text-[11px] text-slate-500">
-                        {d.open} open · <strong className="text-[#ef4444]">{d.overdue} late</strong> ·{' '}
-                        <strong className="text-emerald-700">{d.on_time_rate}% on-time</strong>
-                      </span>
+                    <div key={d.department} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="truncate font-bold text-slate-800">{d.department}</span>
+                        <div className="flex items-center gap-1.5 shrink-0 text-[10.5px] font-bold">
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-slate-600">
+                            {d.open} open
+                          </span>
+                          {d.overdue > 0 && (
+                            <span className="rounded-full bg-rose-50 px-2 py-0.5 text-rose-600">
+                              {d.overdue} late
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-full px-2 py-0.5 ${
+                              d.on_time_rate >= trends.targets.on_time_closure
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-amber-50 text-amber-700'
+                            }`}
+                          >
+                            {d.on_time_rate}%
+                          </span>
+                        </div>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            d.on_time_rate >= trends.targets.on_time_closure
+                              ? 'bg-emerald-500'
+                              : d.overdue > 0
+                              ? 'bg-rose-500'
+                              : 'bg-[#0E72ED]'
+                          }`}
+                          style={{ width: `${Math.max(d.on_time_rate > 0 ? 6 : 0, Math.min(100, d.on_time_rate))}%` }}
+                        />
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -505,12 +617,13 @@ function QuarterlyTrendSvg({
   months: TrendMonth[];
   targets: { on_time_closure: number; overdue_rate: number };
 }) {
-  const W = 560;
-  const H = 185;
-  const padL = 34;
-  const padR = 16;
-  const padT = 14;
-  const padB = 28;
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const W = 760;
+  const H = 228;
+  const padL = 42;
+  const padR = 54;
+  const padT = 18;
+  const padB = 30;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -518,87 +631,251 @@ function QuarterlyTrendSvg({
     months.length <= 1 ? padL + plotW / 2 : padL + (idx / (months.length - 1)) * plotW;
   const yAt = (pct: number) => padT + plotH - (Math.min(100, Math.max(0, pct)) / 100) * plotH;
 
+  // Gentle monotone cubic path helper so curves stay crisp and never overshoot 0–100%
+  const smoothPath = (pts: { x: number; y: number }[]) => {
+    if (pts.length === 0) return '';
+    if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i];
+      const p1 = pts[i + 1];
+      const cx = (p0.x + p1.x) / 2;
+      d += ` C ${cx} ${p0.y}, ${cx} ${p1.y}, ${p1.x} ${p1.y}`;
+    }
+    return d;
+  };
+
+  const areaPath = (pts: { x: number; y: number }[]) => {
+    if (pts.length < 2) return '';
+    const baselineY = yAt(0);
+    return `${smoothPath(pts)} L ${pts[pts.length - 1].x} ${baselineY} L ${pts[0].x} ${baselineY} Z`;
+  };
+
   const onTimePts = months
-    .map((m, i) => (m.on_time_rate !== null ? { x: xAt(i), y: yAt(m.on_time_rate), val: m.on_time_rate, label: m.label } : null))
-    .filter(Boolean) as { x: number; y: number; val: number; label: string }[];
+    .map((m, i) => (m.on_time_rate !== null ? { x: xAt(i), y: yAt(m.on_time_rate), val: m.on_time_rate, label: m.label, idx: i } : null))
+    .filter(Boolean) as { x: number; y: number; val: number; label: string; idx: number }[];
 
   const overduePts = months.map((m, i) => ({
     x: xAt(i),
     y: yAt(m.overdue_rate),
     val: m.overdue_rate,
     label: m.label,
+    idx: i,
   }));
 
-  const poly = (pts: { x: number; y: number }[]) => pts.map((p) => `${p.x},${p.y}`).join(' ');
+  const hovered = hoverIdx !== null ? months[hoverIdx] : null;
+  const hoverX = hoverIdx !== null ? xAt(hoverIdx) : 0;
+  const tooltipOnLeft = hoverIdx !== null && hoverIdx >= months.length - 2;
 
   return (
-    <div className="rounded-2xl bg-white p-3">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-48 overflow-visible">
+    <div className="relative w-full">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full h-auto block select-none"
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <defs>
+          <linearGradient id="ovAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#ef4444" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#ef4444" stopOpacity="0.01" />
+          </linearGradient>
+          <linearGradient id="otAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#10b981" stopOpacity="0.24" />
+            <stop offset="100%" stopColor="#10b981" stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+
+        {/* Gridlines & Y-axis labels */}
         {[0, 25, 50, 75, 100].map((v) => (
           <g key={v}>
-            <line x1={padL} y1={yAt(v)} x2={W - padR} y2={yAt(v)} stroke="#f1f5f9" strokeWidth="1" />
-            <text x={padL - 6} y={yAt(v) + 3.5} textAnchor="end" fontSize="9.5" fill="#94a3b8">
+            <line
+              x1={padL}
+              y1={yAt(v)}
+              x2={W - padR}
+              y2={yAt(v)}
+              stroke={v === 0 ? '#e2e8f0' : '#f1f5f9'}
+              strokeWidth={v === 0 ? 1.25 : 1}
+            />
+            <text x={padL - 10} y={yAt(v) + 4} textAnchor="end" fontSize="10.5" fontWeight="600" fill="#94a3b8">
               {v}%
             </text>
           </g>
         ))}
 
-        {/* Target reference lines */}
+        {/* Goal reference lines with inline right-side labels */}
         <line
           x1={padL}
           y1={yAt(targets.on_time_closure)}
           x2={W - padR}
           y2={yAt(targets.on_time_closure)}
           stroke="#10b981"
-          strokeWidth="1"
-          strokeDasharray="4 4"
-          opacity="0.55"
+          strokeWidth="1.2"
+          strokeDasharray="5 5"
+          opacity="0.5"
         />
+        <text x={W - padR + 6} y={yAt(targets.on_time_closure) + 3.5} fontSize="9.5" fontWeight="700" fill="#059669">
+          ≥{targets.on_time_closure}%
+        </text>
+
         <line
           x1={padL}
           y1={yAt(targets.overdue_rate)}
           x2={W - padR}
           y2={yAt(targets.overdue_rate)}
           stroke="#ef4444"
-          strokeWidth="1"
-          strokeDasharray="4 4"
-          opacity="0.55"
+          strokeWidth="1.2"
+          strokeDasharray="5 5"
+          opacity="0.5"
         />
+        <text x={W - padR + 6} y={yAt(targets.overdue_rate) + 3.5} fontSize="9.5" fontWeight="700" fill="#e11d48">
+          &lt;{targets.overdue_rate}%
+        </text>
 
-        {/* On-time line */}
-        {onTimePts.length > 1 && (
-          <polyline fill="none" stroke="#10b981" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" points={poly(onTimePts)} />
+        {/* Soft gradient area fills */}
+        {overduePts.length > 1 && <path d={areaPath(overduePts)} fill="url(#ovAreaGrad)" />}
+        {onTimePts.length > 1 && <path d={areaPath(onTimePts)} fill="url(#otAreaGrad)" />}
+
+        {/* Hover crosshair */}
+        {hoverIdx !== null && (
+          <line
+            x1={hoverX}
+            y1={padT}
+            x2={hoverX}
+            y2={yAt(0)}
+            stroke="#cbd5e1"
+            strokeWidth="1.25"
+            strokeDasharray="4 4"
+          />
         )}
-        {onTimePts.map((p, i) => (
-          <g key={`ot-${i}`}>
-            <circle cx={p.x} cy={p.y} r="4.5" fill="#10b981" stroke="#ffffff" strokeWidth="1.5">
-              <title>{`${p.label}: ${p.val}% On-Time`}</title>
-            </circle>
-            <text x={p.x} y={p.y - 8} textAnchor="middle" fontSize="9.5" fontWeight="700" fill="#059669">
-              {p.val}%
-            </text>
-          </g>
-        ))}
 
-        {/* Overdue line */}
+        {/* Overdue smooth curve */}
         {overduePts.length > 1 && (
-          <polyline fill="none" stroke="#ef4444" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" points={poly(overduePts)} />
+          <path
+            d={smoothPath(overduePts)}
+            fill="none"
+            stroke="#f43f5e"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         )}
-        {overduePts.map((p, i) => (
-          <g key={`ov-${i}`}>
-            <circle cx={p.x} cy={p.y} r="4" fill="#ef4444" stroke="#ffffff" strokeWidth="1.5">
-              <title>{`${p.label}: ${p.val}% Overdue`}</title>
-            </circle>
-          </g>
-        ))}
+        {overduePts.map((p) => {
+          const active = hoverIdx === p.idx;
+          return (
+            <circle
+              key={`ov-${p.idx}`}
+              cx={p.x}
+              cy={p.y}
+              r={active ? 6.5 : 4.2}
+              fill={active ? '#e11d48' : '#f43f5e'}
+              stroke="#ffffff"
+              strokeWidth="2.2"
+              className="transition-all duration-150"
+            />
+          );
+        })}
+
+        {/* On-time smooth curve */}
+        {onTimePts.length > 1 && (
+          <path
+            d={smoothPath(onTimePts)}
+            fill="none"
+            stroke="#10b981"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
+        {onTimePts.map((p) => {
+          const active = hoverIdx === p.idx;
+          return (
+            <g key={`ot-${p.idx}`}>
+              <circle
+                cx={p.x}
+                cy={p.y}
+                r={active ? 6.5 : 4.5}
+                fill={active ? '#059669' : '#10b981'}
+                stroke="#ffffff"
+                strokeWidth="2.2"
+                className="transition-all duration-150"
+              />
+              {p.idx === months.length - 1 && (
+                <text x={p.x} y={Math.max(padT + 10, p.y - 11)} textAnchor="middle" fontSize="10" fontWeight="800" fill="#059669">
+                  {p.val}%
+                </text>
+              )}
+            </g>
+          );
+        })}
 
         {/* X-axis Month Labels */}
         {months.map((m, i) => (
-          <text key={m.month} x={xAt(i)} y={H - 8} textAnchor="middle" fontSize="10" fontWeight="600" fill="#64748b">
+          <text
+            key={m.month}
+            x={xAt(i)}
+            y={H - 8}
+            textAnchor="middle"
+            fontSize="11"
+            fontWeight={hoverIdx === i ? '800' : '600'}
+            fill={hoverIdx === i ? '#0f172a' : '#64748b'}
+          >
             {m.label}
           </text>
         ))}
+
+        {/* Invisible wide hover columns for effortless tooltip */}
+        {months.map((m, i) => {
+          const colW = months.length > 1 ? plotW / (months.length - 1) : plotW;
+          return (
+            <rect
+              key={`hit-${m.month}`}
+              x={xAt(i) - colW / 2}
+              y={padT}
+              width={colW}
+              height={plotH + 22}
+              fill="transparent"
+              className="cursor-crosshair"
+              onMouseEnter={() => setHoverIdx(i)}
+            />
+          );
+        })}
       </svg>
+
+      {/* Crisp floating tooltip */}
+      {hovered && hoverIdx !== null && (
+        <div
+          className="pointer-events-none absolute top-2 z-20 w-44 rounded-xl border border-slate-200/80 bg-white/95 p-3 shadow-[0_10px_28px_rgba(15,23,42,0.12)] backdrop-blur-xs text-[11px]"
+          style={{
+            left: tooltipOnLeft
+              ? `calc(${(hoverX / W) * 100}% - 186px)`
+              : `calc(${(hoverX / W) * 100}% + 12px)`,
+          }}
+        >
+          <div className="mb-1.5 font-extrabold text-slate-900">{hovered.label}</div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-slate-500">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" /> On-Time
+              </span>
+              <span className="font-extrabold text-emerald-700">
+                {hovered.on_time_rate !== null ? `${hovered.on_time_rate}%` : '—'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-slate-500">
+                <span className="h-2 w-2 rounded-full bg-rose-500" /> Overdue
+              </span>
+              <span className="font-extrabold text-rose-600">{hovered.overdue_rate}%</span>
+            </div>
+            <div className="flex items-center justify-between border-t border-slate-100 pt-1 text-[10.5px]">
+              <span className="text-slate-400">Created / Closed</span>
+              <span className="font-bold text-slate-700">
+                {hovered.created} / {hovered.closed}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
