@@ -46,11 +46,18 @@ import {
 } from './workflow.mjs';
 import { generateWeeklySundayDigest, runDailySweep, startSchedulers } from './scheduler.mjs';
 import { sendMeetingWhatsAppInvites } from './whatsapp.mjs';
+import { seedDatabase } from './seed.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 initSchema();
+if (process.env.AUTO_SEED !== 'false') {
+  const seedRes = seedDatabase({ onlyIfEmpty: true });
+  if (!seedRes.skipped) {
+    console.log('Auto-seeded fresh database:', seedRes.totals);
+  }
+}
 startSchedulers();
 
 const app = express();

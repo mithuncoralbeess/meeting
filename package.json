@@ -12,6 +12,7 @@
     "client": "vite",
     "build": "vite build",
     "start": "node server/index.mjs",
+    "seed": "node server/seed.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
