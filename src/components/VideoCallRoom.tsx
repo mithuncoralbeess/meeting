@@ -280,6 +280,8 @@ export function VideoCallRoom({
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordSecRef = useRef<number>(0);
   const fallbackCanvasTimerRef = useRef<number | null>(null);
+  const compressorVideoRef = useRef<HTMLVideoElement | null>(null);
+  const compressorTracksRef = useRef<MediaStreamTrack[]>([]);
   const speechRecRef = useRef<any>(null);
   const liveTranscriptRef = useRef<string>('');
   const iceServersRef = useRef<RTCIceServer[]>(ICE_CONFIG.iceServers || []);
@@ -384,6 +386,19 @@ export function VideoCallRoom({
       clearInterval(fallbackCanvasTimerRef.current);
       fallbackCanvasTimerRef.current = null;
     }
+    if (compressorVideoRef.current) {
+      try {
+        compressorVideoRef.current.pause();
+        compressorVideoRef.current.srcObject = null;
+      } catch {}
+      compressorVideoRef.current = null;
+    }
+    for (const t of compressorTracksRef.current) {
+      try {
+        t.stop();
+      } catch {}
+    }
+    compressorTracksRef.current = [];
     if (wsRef.current) {
       try {
         if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -749,6 +764,32 @@ export function VideoCallRoom({
     }
   }
 
+  function cleanupCompressor() {
+    if (fallbackCanvasTimerRef.current) {
+      clearInterval(fallbackCanvasTimerRef.current);
+      fallbackCanvasTimerRef.current = null;
+    }
+    if (compressorVideoRef.current) {
+      try {
+        compressorVideoRef.current.pause();
+        compressorVideoRef.current.srcObject = null;
+      } catch {}
+      compressorVideoRef.current = null;
+    }
+    for (const t of compressorTracksRef.current) {
+      try {
+        t.stop();
+      } catch {}
+    }
+    compressorTracksRef.current = [];
+  }
+
+  function formatBytes(bytes: number) {
+    if (!bytes || bytes <= 0) return '0 KB';
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
   function startRecording() {
     if (isRecording) return;
     if (typeof MediaRecorder === 'undefined') {
@@ -756,37 +797,115 @@ export function VideoCallRoom({
       return;
     }
 
-    let streamToRecord: MediaStream | null = screenStreamRef.current || localStreamRef.current;
+    cleanupCompressor();
 
-    // Fallback canvas stream if user joined without camera/mic so recording still saves cleanly
-    if (!streamToRecord || streamToRecord.getTracks().length === 0) {
-      const canvas = document.createElement('canvas');
-      canvas.width = 1280;
-      canvas.height = 720;
-      const ctx = canvas.getContext('2d');
+    const activeSource = screenStreamRef.current || localStreamRef.current;
+    const hasVideoTrack = Boolean(activeSource && activeSource.getVideoTracks().length > 0);
+    const audioTracks = [
+      ...(screenStreamRef.current?.getAudioTracks() || []),
+      ...(localStreamRef.current?.getAudioTracks() || []),
+    ];
+
+    // Highly compressed recording canvas (max 640x360 @ 10 fps => ~60-95 MB/hr instead of ~1 GB/hr)
+    const MAX_W = 640;
+    const MAX_H = 360;
+    const canvas = document.createElement('canvas');
+    canvas.width = MAX_W;
+    canvas.height = MAX_H;
+    const ctx = canvas.getContext('2d');
+
+    let streamToRecord: MediaStream;
+
+    if (hasVideoTrack && ctx) {
+      const hiddenVideo = document.createElement('video');
+      hiddenVideo.muted = true;
+      hiddenVideo.playsInline = true;
+      hiddenVideo.autoplay = true;
+      hiddenVideo.srcObject = activeSource;
+      hiddenVideo.play().catch(() => {});
+      compressorVideoRef.current = hiddenVideo;
+
+      let currentSrcStream = activeSource;
+      const drawCompressedFrame = () => {
+        const desired = screenStreamRef.current || localStreamRef.current;
+        if (desired && desired !== currentSrcStream && desired.getVideoTracks().length > 0) {
+          currentSrcStream = desired;
+          hiddenVideo.srcObject = desired;
+          hiddenVideo.play().catch(() => {});
+        }
+        ctx.fillStyle = '#111827';
+        ctx.fillRect(0, 0, MAX_W, MAX_H);
+        const vw = hiddenVideo.videoWidth;
+        const vh = hiddenVideo.videoHeight;
+        if (vw > 0 && vh > 0) {
+          const scale = Math.min(MAX_W / vw, MAX_H / vh);
+          const dw = Math.round(vw * scale);
+          const dh = Math.round(vh * scale);
+          const dx = Math.round((MAX_W - dw) / 2);
+          const dy = Math.round((MAX_H - dh) / 2);
+          ctx.drawImage(hiddenVideo, dx, dy, dw, dh);
+        } else {
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = 'bold 20px Segoe UI, sans-serif';
+          ctx.fillText(meeting.title.slice(0, 40), 28, 175);
+        }
+      };
+
+      drawCompressedFrame();
+      fallbackCanvasTimerRef.current = window.setInterval(drawCompressedFrame, 100); // 10 fps
+      const canvasStream = canvas.captureStream(10);
+      const canvasVideoTracks = canvasStream.getVideoTracks();
+      compressorTracksRef.current = canvasVideoTracks;
+      streamToRecord = new MediaStream([...canvasVideoTracks, ...audioTracks.slice(0, 1)]);
+    } else if (audioTracks.length > 0 && ctx) {
+      // Audio-only call with lightweight 1 fps title slate (~12-20 MB/hr)
+      const drawSlate = () => {
+        ctx.fillStyle = '#18191c';
+        ctx.fillRect(0, 0, MAX_W, MAX_H);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 22px Segoe UI, sans-serif';
+        ctx.fillText(meeting.title.slice(0, 42), 32, 150);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '14px Segoe UI, sans-serif';
+        ctx.fillText(`Audio Call · ${currentUser.name} · ${new Date().toLocaleTimeString()}`, 32, 185);
+      };
+      drawSlate();
+      fallbackCanvasTimerRef.current = window.setInterval(drawSlate, 1000);
+      const canvasStream = canvas.captureStream(1);
+      const canvasVideoTracks = canvasStream.getVideoTracks();
+      compressorTracksRef.current = canvasVideoTracks;
+      streamToRecord = new MediaStream([...canvasVideoTracks, ...audioTracks.slice(0, 1)]);
+    } else {
+      // Fallback avatar slate (640x360 @ 1 fps)
       const drawFrame = () => {
         if (!ctx) return;
         ctx.fillStyle = '#18191c';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillRect(0, 0, MAX_W, MAX_H);
         ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 36px Segoe UI, sans-serif';
-        ctx.fillText(meeting.title, 60, 120);
+        ctx.font = 'bold 22px Segoe UI, sans-serif';
+        ctx.fillText(meeting.title.slice(0, 42), 32, 150);
         ctx.fillStyle = '#94a3b8';
-        ctx.font = '24px Segoe UI, sans-serif';
-        ctx.fillText(`Recorded by ${currentUser.name} · ${new Date().toLocaleTimeString()}`, 60, 175);
+        ctx.font = '14px Segoe UI, sans-serif';
+        ctx.fillText(`Recorded by ${currentUser.name} · ${new Date().toLocaleTimeString()}`, 32, 185);
       };
       drawFrame();
       fallbackCanvasTimerRef.current = window.setInterval(drawFrame, 1000);
-      streamToRecord = canvas.captureStream(5);
+      const canvasStream = canvas.captureStream(1);
+      compressorTracksRef.current = canvasStream.getVideoTracks();
+      streamToRecord = canvasStream;
     }
 
     const mimeCandidates = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'audio/webm'];
     const supportedMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m));
 
     try {
-      const recorder = supportedMime
-        ? new MediaRecorder(streamToRecord, { mimeType: supportedMime })
-        : new MediaRecorder(streamToRecord);
+      // High-compression bitrate profile: ~180 kbps video (VP9) + ~24 kbps speech audio (Opus) => ~60-95 MB / hour
+      const recorderOptions: MediaRecorderOptions = {
+        videoBitsPerSecond: 180_000,
+        audioBitsPerSecond: 24_000,
+        ...(supportedMime ? { mimeType: supportedMime } : {}),
+      };
+      const recorder = new MediaRecorder(streamToRecord, recorderOptions);
 
       recordedChunksRef.current = [];
       recordSecRef.current = 0;
@@ -796,7 +915,8 @@ export function VideoCallRoom({
         if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
       };
 
-      recorder.start(1000);
+      // 5s chunks reduce container overhead & memory churn for long recordings
+      recorder.start(5000);
       recorderRef.current = recorder;
       setIsRecording(true);
       setRecordToast('');
@@ -849,10 +969,7 @@ export function VideoCallRoom({
         speechRecRef.current = null;
       }
       recorder.onstop = async () => {
-        if (fallbackCanvasTimerRef.current) {
-          clearInterval(fallbackCanvasTimerRef.current);
-          fallbackCanvasTimerRef.current = null;
-        }
+        cleanupCompressor();
         setIsRecording(false);
         sendWs({ type: 'recording-state', isRecording: false });
 
@@ -870,10 +987,16 @@ export function VideoCallRoom({
             if (liveTranscriptRef.current.trim()) {
               fd.append('transcript', liveTranscriptRef.current.trim());
             }
-            await api.post(`/api/meetings/${meeting.id}/recordings`, fd);
+            const saved = await api.post<{ size_bytes?: number; server_compressed?: boolean }>(
+              `/api/meetings/${meeting.id}/recordings`,
+              fd
+            );
             await onRefreshMeeting();
-            setRecordToast('Recording saved under this meeting!');
-            setTimeout(() => setRecordToast(''), 4000);
+            const sizeLabel = formatBytes(saved?.size_bytes || blob.size);
+            setRecordToast(
+              `Recording saved (${sizeLabel} · high compression${saved?.server_compressed ? ' + server' : ''})!`
+            );
+            setTimeout(() => setRecordToast(''), 5000);
           } catch (err: any) {
             setFormErr(err?.message || 'Failed to upload recording.');
           }

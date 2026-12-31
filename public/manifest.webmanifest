@@ -1,16 +1,20 @@
 {
   "name": "MeetGov — 4-Layer Meeting Governance & Action Tracker",
   "short_name": "MeetGov",
-  "description": "Live video meeting platform with manual call recording, live notes & decisions, single-owner action points, non-dismissible alerts, and KPI scoreboards.",
+  "description": "Live video meeting platform with compressed call recording, live notes & decisions, single-owner action points, SSO, 2FA, and KPI scoreboards.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#f4f6fc",
   "theme_color": "#0E72ED",
+  "categories": ["business", "productivity"],
   "icons": [
     {
       "src": "/favicon.svg",
       "sizes": "any",
-      "type": "image/svg+xml"
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
     }
   ]
 }

@@ -29,6 +29,7 @@ export interface User {
   avatar_color: string;
   avatar_url?: string | null;
   phone?: string;
+  totp_enabled?: number | boolean;
 }
 
 export interface OrgSettings {
@@ -48,6 +49,20 @@ export interface OrgSettings {
   whatsapp_access_token?: string;
   whatsapp_default_country_code?: string;
   public_app_url?: string;
+  microsoft_enabled?: number | boolean;
+  microsoft_tenant_id?: string;
+  microsoft_client_id?: string;
+  microsoft_client_secret?: string;
+  microsoft_allowed_domain?: string;
+  oidc_enabled?: number | boolean;
+  oidc_label?: string;
+  oidc_issuer?: string;
+  oidc_client_id?: string;
+  oidc_client_secret?: string;
+  oidc_allowed_domain?: string;
+  email_enabled?: number | boolean;
+  email_from?: string;
+  resend_api_key?: string;
   kpi_on_time_target: number;
   kpi_overdue_target: number;
   kpi_avg_days_overdue_target: number;
@@ -228,6 +243,9 @@ export interface Meeting {
   recurrence?: 'None' | 'Weekly' | 'Twice Monthly' | 'Monthly';
   hod_only?: number | boolean;
   gm_hod_only?: number | boolean;
+  meeting_mode?: 'online' | 'offline';
+  location?: string;
+  duration_minutes?: number | null;
   next_meeting_id?: string | null;
   scheduled_at: string;
   status: 'Scheduled' | 'In Progress' | 'Ended';
@@ -289,6 +307,11 @@ export interface BootstrapData {
   needsSetup?: boolean;
   needsAuth?: boolean;
   googleClientId?: string;
+  sso?: {
+    microsoft_enabled: boolean;
+    oidc_enabled: boolean;
+    oidc_label: string;
+  };
   currentUser: User;
   users: User[];
   departments: Department[];

@@ -75,7 +75,11 @@ export function initSchema() {
       manager_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       avatar_color TEXT NOT NULL DEFAULT '#0E72ED',
       avatar_url TEXT,
-      phone TEXT DEFAULT ''
+      phone TEXT DEFAULT '',
+      totp_secret TEXT DEFAULT '',
+      totp_pending_secret TEXT DEFAULT '',
+      totp_enabled INTEGER NOT NULL DEFAULT 0,
+      totp_backup_codes_json TEXT DEFAULT '[]'
     );
 
     CREATE TABLE IF NOT EXISTS org_settings (
@@ -95,6 +99,20 @@ export function initSchema() {
       whatsapp_access_token TEXT DEFAULT '',
       whatsapp_default_country_code TEXT DEFAULT '91',
       public_app_url TEXT DEFAULT '',
+      microsoft_enabled INTEGER NOT NULL DEFAULT 0,
+      microsoft_tenant_id TEXT DEFAULT 'common',
+      microsoft_client_id TEXT DEFAULT '',
+      microsoft_client_secret TEXT DEFAULT '',
+      microsoft_allowed_domain TEXT DEFAULT '',
+      oidc_enabled INTEGER NOT NULL DEFAULT 0,
+      oidc_label TEXT DEFAULT 'Company SSO',
+      oidc_issuer TEXT DEFAULT '',
+      oidc_client_id TEXT DEFAULT '',
+      oidc_client_secret TEXT DEFAULT '',
+      oidc_allowed_domain TEXT DEFAULT '',
+      email_enabled INTEGER NOT NULL DEFAULT 0,
+      email_from TEXT DEFAULT 'MeetGov <onboarding@resend.dev>',
+      resend_api_key TEXT DEFAULT '',
       kpi_on_time_target REAL NOT NULL DEFAULT 85,
       kpi_overdue_target REAL NOT NULL DEFAULT 10,
       kpi_avg_days_overdue_target REAL NOT NULL DEFAULT 7,
@@ -111,6 +129,9 @@ export function initSchema() {
       recurrence TEXT NOT NULL DEFAULT 'None' CHECK(recurrence IN ('None','Weekly','Twice Monthly','Monthly')),
       hod_only INTEGER NOT NULL DEFAULT 0,
       gm_hod_only INTEGER NOT NULL DEFAULT 0,
+      meeting_mode TEXT NOT NULL DEFAULT 'online' CHECK(meeting_mode IN ('online','offline')),
+      location TEXT DEFAULT '',
+      duration_minutes INTEGER,
       next_meeting_id TEXT,
       scheduled_at TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Scheduled' CHECK(status IN ('Scheduled','In Progress','Ended')),
@@ -258,6 +279,23 @@ export function initSchema() {
       details_json TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS password_resets (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      endpoint TEXT NOT NULL UNIQUE,
+      keys_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Safe migrations for existing databases
@@ -271,6 +309,9 @@ export function initSchema() {
   try { db.exec("ALTER TABLE meetings ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'None'"); } catch {}
   try { db.exec('ALTER TABLE meetings ADD COLUMN hod_only INTEGER NOT NULL DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE meetings ADD COLUMN gm_hod_only INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec("ALTER TABLE meetings ADD COLUMN meeting_mode TEXT NOT NULL DEFAULT 'online'"); } catch {}
+  try { db.exec("ALTER TABLE meetings ADD COLUMN location TEXT DEFAULT ''"); } catch {}
+  try { db.exec('ALTER TABLE meetings ADD COLUMN duration_minutes INTEGER'); } catch {}
   try { db.exec('ALTER TABLE meetings ADD COLUMN next_meeting_id TEXT'); } catch {}
   try { db.exec("ALTER TABLE meeting_recordings ADD COLUMN transcript TEXT DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE meeting_recordings ADD COLUMN ai_summary TEXT DEFAULT ''"); } catch {}
@@ -281,6 +322,24 @@ export function initSchema() {
   try { db.exec("ALTER TABLE org_settings ADD COLUMN whatsapp_access_token TEXT DEFAULT ''"); } catch {}
   try { db.exec("ALTER TABLE org_settings ADD COLUMN whatsapp_default_country_code TEXT DEFAULT '91'"); } catch {}
   try { db.exec("ALTER TABLE org_settings ADD COLUMN public_app_url TEXT DEFAULT ''"); } catch {}
+  try { db.exec('ALTER TABLE org_settings ADD COLUMN microsoft_enabled INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN microsoft_tenant_id TEXT DEFAULT 'common'"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN microsoft_client_id TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN microsoft_client_secret TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN microsoft_allowed_domain TEXT DEFAULT ''"); } catch {}
+  try { db.exec('ALTER TABLE org_settings ADD COLUMN oidc_enabled INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN oidc_label TEXT DEFAULT 'Company SSO'"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN oidc_issuer TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN oidc_client_id TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN oidc_client_secret TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN oidc_allowed_domain TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE users ADD COLUMN totp_secret TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE users ADD COLUMN totp_pending_secret TEXT DEFAULT ''"); } catch {}
+  try { db.exec('ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec("ALTER TABLE users ADD COLUMN totp_backup_codes_json TEXT DEFAULT '[]'"); } catch {}
+  try { db.exec('ALTER TABLE org_settings ADD COLUMN email_enabled INTEGER NOT NULL DEFAULT 0'); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN email_from TEXT DEFAULT 'MeetGov <onboarding@resend.dev>'"); } catch {}
+  try { db.exec("ALTER TABLE org_settings ADD COLUMN resend_api_key TEXT DEFAULT ''"); } catch {}
 
   // Performance indexes for hot lookup, RBAC isolation, and dashboard queries
   db.exec(`

@@ -7,16 +7,20 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  Clock,
   Copy,
   Download,
   FileDown,
   FileText,
   Film,
   ListChecks,
+  MapPin,
   MessageCircle,
+  Pencil,
   Play,
   Plus,
   Repeat,
+  Save,
   Send,
   Square,
   StickyNote,
@@ -79,6 +83,33 @@ const LAYER_META = [
   { layer: 4, name: 'Layer 4 · Intra-Dept Team', sub: 'HOD & Team · Twice Monthly', badge: 'bg-teal-600 text-white' },
 ];
 
+function toLocalDateTimeInput(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+function getMeetingDurationMin(m: Meeting): number | null {
+  if (m.duration_minutes !== undefined && m.duration_minutes !== null) {
+    return Number(m.duration_minutes);
+  }
+  if (m.started_at && m.ended_at) {
+    return Math.max(0, Math.round((new Date(m.ended_at).getTime() - new Date(m.started_at).getTime()) / 60000));
+  }
+  return null;
+}
+
 export function MeetingsPage({
   currentUser,
   users,
@@ -89,7 +120,7 @@ export function MeetingsPage({
   onSelectAction,
 }: Props) {
   const [meetings, setMeetings] = useState<Meeting[]>([]);
-  const [layerFilter, setLayerFilter] = useState<number | 'all' | 'live'>('all');
+  const [layerFilter, setLayerFilter] = useState<number | 'all' | 'live' | 'offline'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(initialMeetingId || null);
   const [detail, setDetail] = useState<MeetingDetailData | null>(null);
   const [inVideoCall, setInVideoCall] = useState(Boolean(initialMeetingId));
@@ -109,6 +140,15 @@ export function MeetingsPage({
   });
   const [endSummary, setEndSummary] = useState('');
   const [showEndBox, setShowEndBox] = useState(false);
+  const [endStartInput, setEndStartInput] = useState('');
+  const [endEndInput, setEndEndInput] = useState('');
+  const [endDurationInput, setEndDurationInput] = useState('');
+  const [showTimeEditor, setShowTimeEditor] = useState(false);
+  const [editLocation, setEditLocation] = useState('');
+  const [editStart, setEditStart] = useState('');
+  const [editEnd, setEditEnd] = useState('');
+  const [editDuration, setEditDuration] = useState('');
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [transcriptDrafts, setTranscriptDrafts] = useState<Record<string, string>>({});
   const [analyzingRecId, setAnalyzingRecId] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -123,6 +163,8 @@ export function MeetingsPage({
   const [newDept, setNewDept] = useState(currentUser.department_id || departments[0]?.id || '');
   const [newHodOnly, setNewHodOnly] = useState(false);
   const [newGmHodOnly, setNewGmHodOnly] = useState(false);
+  const [newMode, setNewMode] = useState<'online' | 'offline'>('online');
+  const [newLocation, setNewLocation] = useState('');
   const [newDateTime, setNewDateTime] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 2);
@@ -150,6 +192,20 @@ export function MeetingsPage({
     if (selectedId) loadDetail(selectedId);
   }, [refreshKey, selectedId]);
 
+  useEffect(() => {
+    const mtg = detail?.meeting;
+    if (!mtg || mtg.status !== 'In Progress' || !mtg.started_at) {
+      setElapsedSec(0);
+      return;
+    }
+    const update = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - new Date(mtg.started_at!).getTime()) / 1000)));
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [detail?.meeting?.id, detail?.meeting?.status, detail?.meeting?.started_at]);
+
   async function createMeeting(e: React.FormEvent) {
     e.preventDefault();
     if (!newTitle.trim()) return;
@@ -165,6 +221,8 @@ export function MeetingsPage({
         department_id: newHodOnly ? null : newDept,
         hod_only: newHodOnly,
         gm_hod_only: newGmHodOnly,
+        meeting_mode: newMode,
+        location: newMode === 'offline' ? newLocation.trim() : '',
         recurrence: newRecurrence,
         scheduled_at: new Date(newDateTime).toISOString(),
         host_id: newHostId,
@@ -176,6 +234,8 @@ export function MeetingsPage({
       setNewTitle('');
       setNewHodOnly(false);
       setNewGmHodOnly(false);
+      setNewMode('online');
+      setNewLocation('');
       setNewParticipantIds([]);
       setNewRecurrence('None');
       await loadMeetings();
@@ -215,8 +275,10 @@ export function MeetingsPage({
       ['Board', 'GM', 'Coordinator', 'HOD'].includes(currentUser.org_role);
     const isEnded = meeting.status === 'Ended';
     const isLive = meeting.status === 'In Progress';
+    const isOffline = meeting.meeting_mode === 'offline';
+    const savedDurationMin = getMeetingDurationMin(meeting);
 
-    if (inVideoCall && !isEnded) {
+    if (inVideoCall && !isEnded && !isOffline) {
       return (
         <VideoCallRoom
           meeting={meeting}
@@ -249,6 +311,7 @@ export function MeetingsPage({
             setSelectedId(null);
             setDetail(null);
             setShowEndBox(false);
+            setShowTimeEditor(false);
           }}
           className="btn-tactile inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-600 shadow-2xs hover:bg-slate-50 hover:text-slate-900"
         >
@@ -305,6 +368,15 @@ export function MeetingsPage({
                     All Department Heads Only
                   </span>
                 )}
+                {isOffline ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700 border border-indigo-200/80">
+                    <MapPin className="h-3 w-3" /> Offline · In-Person
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-50/70 px-2.5 py-0.5 text-[11px] font-semibold text-[#0E72ED] border border-sky-200/70">
+                    <Video className="h-3 w-3" /> Online Video
+                  </span>
+                )}
                 {Boolean(meeting.gm_hod_only) && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2.5 py-0.5 text-[11px] font-bold text-violet-800">
                     GM &amp; HOD Only
@@ -323,6 +395,35 @@ export function MeetingsPage({
                   {new Date(meeting.scheduled_at).toLocaleString()}
                   <span className="text-slate-400">({meeting.cadence})</span>
                 </span>
+                {isOffline && meeting.location && (
+                  <>
+                    <span className="hidden h-3 w-px bg-slate-200 sm:inline-block" />
+                    <span className="inline-flex items-center gap-1 font-semibold text-indigo-700">
+                      <MapPin className="h-3.5 w-3.5" /> {meeting.location}
+                    </span>
+                  </>
+                )}
+                {(meeting.started_at || savedDurationMin !== null) && (
+                  <>
+                    <span className="hidden h-3 w-px bg-slate-200 sm:inline-block" />
+                    <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                      <Clock className="h-3.5 w-3.5 text-slate-400" />
+                      {meeting.started_at && (
+                        <>
+                          {new Date(meeting.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          {meeting.ended_at
+                            ? ` – ${new Date(meeting.ended_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                            : ' – Ongoing'}
+                        </>
+                      )}
+                      {savedDurationMin !== null && (
+                        <span className="ml-1 rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-bold text-slate-700">
+                          {savedDurationMin} min
+                        </span>
+                      )}
+                    </span>
+                  </>
+                )}
                 <span className="hidden h-3 w-px bg-slate-200 sm:inline-block" />
                 <span>
                   Host: <strong className="font-bold text-slate-800">{meeting.host?.name}</strong>
@@ -336,35 +437,40 @@ export function MeetingsPage({
 
             {/* Primary Actions Only (clean hierarchy, never wraps awkwardly) */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!isEnded && !isOffline && (
+                <button
+                  onClick={() => setInVideoCall(true)}
+                  className="btn-tactile inline-flex items-center gap-2 rounded-full bg-[#0E72ED] px-5 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_18px_rgba(14,114,237,0.28)] hover:bg-[#2681F2] transition"
+                >
+                  <Video className="h-4 w-4" />
+                  {isLive ? 'Join Live Call' : isHostOrCoord ? 'Start Video Call' : 'Join Video Call'}
+                </button>
+              )}
+              {isLive && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-extrabold text-emerald-700 tabular-nums">
+                  <Clock className="h-3.5 w-3.5 animate-pulse" /> {fmtElapsed(elapsedSec)}
+                </span>
+              )}
               {!isEnded && (
-                <>
-                  <button
-                    onClick={() => setInVideoCall(true)}
-                    className="btn-tactile inline-flex items-center gap-2 rounded-full bg-[#0E72ED] px-5 py-2.5 text-xs font-extrabold text-white shadow-[0_6px_18px_rgba(14,114,237,0.28)] hover:bg-[#2681F2] transition"
-                  >
-                    <Video className="h-4 w-4" />
-                    {isLive ? 'Join Live Call' : isHostOrCoord ? 'Start Video Call' : 'Join Video Call'}
-                  </button>
-                  <button
-                    disabled={busy}
-                    onClick={async () => {
-                      setBusy(true);
-                      try {
-                        const res = await api.post<WhatsAppInviteResult>(`/api/meetings/${meeting.id}/whatsapp-invite`, {
-                          send_now: true,
-                        });
-                        setWaModal(res);
-                      } catch (e: any) {
-                        setError(e.message);
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                    className="btn-tactile inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
-                  >
-                    <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Invite
-                  </button>
-                </>
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await api.post<WhatsAppInviteResult>(`/api/meetings/${meeting.id}/whatsapp-invite`, {
+                        send_now: true,
+                      });
+                      setWaModal(res);
+                    } catch (e: any) {
+                      setError(e.message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="btn-tactile inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Invite
+                </button>
               )}
               {isHostOrCoord && meeting.status === 'Scheduled' && (
                 <button
@@ -372,13 +478,28 @@ export function MeetingsPage({
                   onClick={() => runMeetingAction(() => api.post(`/api/meetings/${meeting.id}/start`))}
                   className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
                 >
-                  <Play className="h-3.5 w-3.5" /> Mark Live
+                  <Play className="h-3.5 w-3.5" /> {isOffline ? 'Start Offline Meeting' : 'Mark Live'}
                 </button>
               )}
               {isHostOrCoord && !isEnded && (
                 <button
                   disabled={busy}
-                  onClick={() => setShowEndBox((v) => !v)}
+                  onClick={() => {
+                    const next = !showEndBox;
+                    setShowEndBox(next);
+                    if (next) {
+                      const sIso = meeting.started_at || meeting.scheduled_at;
+                      const eIso = new Date().toISOString();
+                      setEndStartInput(toLocalDateTimeInput(sIso));
+                      setEndEndInput(toLocalDateTimeInput(eIso));
+                      const diff = Math.max(
+                        1,
+                        Math.round((new Date(eIso).getTime() - new Date(sIso).getTime()) / 60000)
+                      );
+                      setEndDurationInput(meeting.duration_minutes != null ? String(meeting.duration_minutes) : String(diff));
+                      setShowTimeEditor(false);
+                    }
+                  }}
                   className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-slate-900 px-4 py-2.5 text-xs font-bold text-white hover:bg-slate-800"
                 >
                   <Square className="h-3.5 w-3.5" /> End Meeting
@@ -423,6 +544,24 @@ export function MeetingsPage({
                 >
                   {copiedId === meeting.id ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
                   {copiedId === meeting.id ? 'Copied!' : 'Copy Link'}
+                </button>
+              )}
+              {isHostOrCoord && (
+                <button
+                  onClick={() => {
+                    const next = !showTimeEditor;
+                    setShowTimeEditor(next);
+                    if (next) {
+                      setEditLocation(meeting.location || '');
+                      setEditStart(toLocalDateTimeInput(meeting.started_at || meeting.scheduled_at));
+                      setEditEnd(toLocalDateTimeInput(meeting.ended_at));
+                      setEditDuration(savedDurationMin !== null ? String(savedDurationMin) : '');
+                      setShowEndBox(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:border-slate-300 hover:text-slate-900"
+                >
+                  <Pencil className="h-3.5 w-3.5 text-indigo-600" /> {isOffline ? 'Edit Time & Venue' : 'Edit Time'}
                 </button>
               )}
               <a
@@ -474,10 +613,127 @@ export function MeetingsPage({
             </div>
           )}
 
+          {showTimeEditor && (
+            <div className="mx-6 mb-4 mt-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-indigo-900">
+                  Save Actual Meeting Time {isOffline ? '& Venue' : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowTimeEditor(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700">Start Time</label>
+                  <input
+                    type="datetime-local"
+                    value={editStart}
+                    onChange={(e) => setEditStart(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700">End Time</label>
+                  <input
+                    type="datetime-local"
+                    value={editEnd}
+                    onChange={(e) => setEditEnd(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700">Duration (minutes)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editDuration}
+                    onChange={(e) => setEditDuration(e.target.value)}
+                    placeholder="Auto from start/end"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                {isOffline && (
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-700">Location / Venue</label>
+                    <input
+                      type="text"
+                      value={editLocation}
+                      onChange={(e) => setEditLocation(e.target.value)}
+                      placeholder="e.g. Board Room A"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    runMeetingAction(async () => {
+                      await api.patch(`/api/meetings/${meeting.id}`, {
+                        started_at: editStart ? new Date(editStart).toISOString() : null,
+                        ended_at: editEnd ? new Date(editEnd).toISOString() : null,
+                        duration_minutes: editDuration === '' ? undefined : Number(editDuration),
+                        location: isOffline ? editLocation : undefined,
+                      });
+                      setShowTimeEditor(false);
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                >
+                  <Save className="h-3.5 w-3.5" /> Save Meeting Time
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTimeEditor(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           {showEndBox && !isEnded && (
-            <div className="mt-4 rounded-xl border border-slate-300 bg-slate-50 p-4 space-y-2.5">
+            <div className="mx-6 mb-4 mt-2 rounded-xl border border-slate-300 bg-slate-50 p-4 space-y-3">
               <div className="text-xs font-bold text-slate-900">
-                End Meeting &amp; Save Notes + Tasks Under This Meeting
+                End Meeting &amp; Save Time, Notes + Tasks Under This Meeting
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700">Started At</label>
+                  <input
+                    type="datetime-local"
+                    value={endStartInput}
+                    onChange={(e) => setEndStartInput(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700">Ended At</label>
+                  <input
+                    type="datetime-local"
+                    value={endEndInput}
+                    onChange={(e) => setEndEndInput(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-700">Duration (minutes)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={endDurationInput}
+                    onChange={(e) => setEndDurationInput(e.target.value)}
+                    placeholder="Auto calculated"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
               </div>
               <textarea
                 value={endSummary}
@@ -491,7 +747,12 @@ export function MeetingsPage({
                   disabled={busy}
                   onClick={() =>
                     runMeetingAction(async () => {
-                      await api.post(`/api/meetings/${meeting.id}/end`, { summary: endSummary });
+                      await api.post(`/api/meetings/${meeting.id}/end`, {
+                        summary: endSummary,
+                        started_at: endStartInput ? new Date(endStartInput).toISOString() : undefined,
+                        ended_at: endEndInput ? new Date(endEndInput).toISOString() : undefined,
+                        duration_minutes: endDurationInput !== '' ? Number(endDurationInput) : undefined,
+                      });
                       setShowEndBox(false);
                       setEndSummary('');
                     })
@@ -532,40 +793,100 @@ export function MeetingsPage({
           )}
         </div>
 
-        {/* VIDEO CALL ATTENDANCE LOG */}
-        {attendance.length > 0 && (
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-900">
-              <UserCheck className="h-4 w-4 text-[#0E72ED]" />
-              Video Call Attendance Log ({attendance.length} session{attendance.length === 1 ? '' : 's'})
-            </h2>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {attendance.map((att) => (
-                <div
-                  key={att.id}
-                  className="flex items-center justify-between rounded-xl bg-[#f8f9fc] px-3.5 py-2.5 text-xs"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <UserAvatar user={att.user} size="xs" />
-                    <div className="min-w-0">
-                      <div className="truncate font-bold text-slate-900">{att.user?.name || 'Participant'}</div>
-                      <div className="text-[10px] text-slate-500">
-                        Joined {new Date(att.joined_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        {att.left_at
-                          ? ` · Left ${new Date(att.left_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                          : ' · Live now'}
+        {/* IN-PERSON ATTENDANCE CHECK-IN (OFFLINE) OR VIDEO CALL ATTENDANCE LOG */}
+        {isOffline ? (
+          (() => {
+            const presentIds = new Set(attendance.map((a) => a.user_id));
+            const eligibleRoster =
+              meeting.participants && meeting.participants.length > 0
+                ? meeting.participants
+                : meeting.department_id
+                ? users.filter(
+                    (u) =>
+                      u.department_id === meeting.department_id ||
+                      ['Board', 'GM', 'Coordinator'].includes(u.org_role)
+                  )
+                : users;
+            return (
+              <div className="rounded-2xl border border-indigo-200/80 bg-white p-5 shadow-xs">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                    <UserCheck className="h-4 w-4 text-indigo-600" />
+                    In-Person Attendance ({presentIds.size} present)
+                  </h2>
+                  {isHostOrCoord && (
+                    <span className="text-[11px] font-medium text-slate-400">
+                      Tap a member to mark Present / Absent
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {eligibleRoster.map((u) => {
+                    const isPresent = presentIds.has(u.id);
+                    return (
+                      <button
+                        key={u.id}
+                        type="button"
+                        disabled={!isHostOrCoord || busy}
+                        onClick={() =>
+                          runMeetingAction(() =>
+                            api.post(`/api/meetings/${meeting.id}/attendance`, {
+                              user_id: u.id,
+                              present: !isPresent,
+                            })
+                          )
+                        }
+                        className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                          isPresent
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-200 bg-[#f8f9fc] text-slate-600 hover:border-indigo-300'
+                        } disabled:cursor-default`}
+                      >
+                        <UserAvatar user={u} size="xs" />
+                        <span>{u.name}</span>
+                        {isPresent && <Check className="h-3.5 w-3.5 text-emerald-600" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()
+        ) : (
+          attendance.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+              <h2 className="mb-3 flex items-center gap-2 text-sm font-bold text-slate-900">
+                <UserCheck className="h-4 w-4 text-[#0E72ED]" />
+                Video Call Attendance Log ({attendance.length} session{attendance.length === 1 ? '' : 's'})
+              </h2>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {attendance.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center justify-between rounded-xl bg-[#f8f9fc] px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <UserAvatar user={att.user} size="xs" />
+                      <div className="min-w-0">
+                        <div className="truncate font-bold text-slate-900">{att.user?.name || 'Participant'}</div>
+                        <div className="text-[10px] text-slate-500">
+                          Joined {new Date(att.joined_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          {att.left_at
+                            ? ` · Left ${new Date(att.left_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                            : ' · Live now'}
+                        </div>
                       </div>
                     </div>
+                    <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-bold text-[#0E72ED]">
+                      {att.duration_sec > 0
+                        ? `${Math.floor(att.duration_sec / 60)}m ${att.duration_sec % 60}s`
+                        : 'Active'}
+                    </span>
                   </div>
-                  <span className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-bold text-[#0E72ED]">
-                    {att.duration_sec > 0
-                      ? `${Math.floor(att.duration_sec / 60)}m ${att.duration_sec % 60}s`
-                      : 'Active'}
-                  </span>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          </div>
+          )
         )}
 
         {/* Escalated Items Auto-Queued on Agenda */}
@@ -1071,11 +1392,14 @@ export function MeetingsPage({
 
   // ==================== MEETINGS DIRECTORY ====================
   const liveMeetingsCount = meetings.filter((m) => m.status === 'In Progress').length;
+  const offlineMeetingsCount = meetings.filter((m) => m.meeting_mode === 'offline').length;
   const filtered =
     layerFilter === 'all'
       ? meetings
       : layerFilter === 'live'
       ? meetings.filter((m) => m.status === 'In Progress')
+      : layerFilter === 'offline'
+      ? meetings.filter((m) => m.meeting_mode === 'offline')
       : meetings.filter((m) => m.layer === layerFilter);
 
   return (
@@ -1086,11 +1410,11 @@ export function MeetingsPage({
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-4">
           <div>
             <span className="inline-flex items-center rounded-full bg-white/15 px-3 py-1 text-[11px] font-bold">
-              Video Rooms &amp; Recaps
+              Online Video &amp; Offline In-Person
             </span>
             <h1 className="mt-2 text-2xl font-extrabold tracking-tight">Meetings Hub</h1>
             <p className="mt-1 text-sm text-blue-100">
-              Start a Zoom-style video call, capture live notes &amp; tasks, and replay recordings anytime.
+              Host video calls or log physical offline meetings — capture notes, save meeting time, and assign tasks in one place.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -1103,6 +1427,7 @@ export function MeetingsPage({
                     layer: 4,
                     title: `Instant Video Meeting (${new Date().toLocaleDateString()})`,
                     department_id: currentUser.department_id || 'dept-exec',
+                    meeting_mode: 'online',
                     scheduled_at: new Date().toISOString(),
                     host_id: currentUser.id,
                     agenda_items: ['Live discussion & decisions', 'Action point assignments'],
@@ -1120,6 +1445,18 @@ export function MeetingsPage({
               className="btn-tactile inline-flex items-center gap-2 rounded-full bg-white px-5 py-3 text-xs font-extrabold text-[#0E72ED] shadow-md hover:bg-blue-50"
             >
               <Video className="h-4 w-4" /> Start Instant Call
+            </button>
+            <button
+              onClick={() => {
+                setNewHodOnly(false);
+                setNewGmHodOnly(false);
+                setNewMode('offline');
+                setNewLocation('');
+                setShowCreateModal(true);
+              }}
+              className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-indigo-950/90 border border-white/20 px-5 py-3 text-xs font-extrabold text-white shadow-md hover:bg-indigo-950"
+            >
+              <MapPin className="h-4 w-4" /> Offline Meeting
             </button>
             {canScheduleAllHeads && (
               <>
@@ -1154,6 +1491,7 @@ export function MeetingsPage({
               onClick={() => {
                 setNewHodOnly(false);
                 setNewGmHodOnly(false);
+                setNewMode('online');
                 setShowCreateModal(true);
               }}
               className="btn-tactile inline-flex items-center gap-1.5 rounded-full bg-white/15 border border-white/25 px-5 py-3 text-xs font-bold text-white hover:bg-white/25"
@@ -1189,6 +1527,16 @@ export function MeetingsPage({
             Live Now ({liveMeetingsCount})
           </button>
         )}
+        <button
+          onClick={() => setLayerFilter(layerFilter === 'offline' ? 'all' : 'offline')}
+          className={`btn-tactile inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition ${
+            layerFilter === 'offline'
+              ? 'bg-indigo-600 text-white shadow-sm'
+              : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+          }`}
+        >
+          <MapPin className="h-3.5 w-3.5" /> In-Person ({offlineMeetingsCount})
+        </button>
         {LAYER_META.map((l) => {
           const count = meetings.filter((m) => m.layer === l.layer).length;
           const active = layerFilter === l.layer;
@@ -1233,6 +1581,11 @@ export function MeetingsPage({
                     Heads Only
                   </span>
                 )}
+                {m.meeting_mode === 'offline' && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700 border border-indigo-200/70">
+                    <MapPin className="h-3 w-3" /> In-Person
+                  </span>
+                )}
                 {Boolean(m.gm_hod_only) && (
                   <span className="rounded-full bg-violet-100 px-2.5 py-0.5 text-[11px] font-bold text-violet-800">
                     GM &amp; HOD Only
@@ -1273,6 +1626,16 @@ export function MeetingsPage({
               <span className="flex items-center gap-1">
                 <Calendar className="h-3.5 w-3.5" /> {new Date(m.scheduled_at).toLocaleString()}
               </span>
+              {m.meeting_mode === 'offline' && m.location && (
+                <span className="flex items-center gap-1 font-semibold text-indigo-700">
+                  <MapPin className="h-3.5 w-3.5" /> {m.location}
+                </span>
+              )}
+              {getMeetingDurationMin(m) !== null && (
+                <span className="flex items-center gap-1 font-semibold text-slate-600">
+                  <Clock className="h-3.5 w-3.5" /> {getMeetingDurationMin(m)} min
+                </span>
+              )}
               <span>Host: <strong className="text-slate-700">{m.host?.name}</strong></span>
             </div>
 
@@ -1298,7 +1661,7 @@ export function MeetingsPage({
                   <AlertTriangle className="h-3.5 w-3.5" /> {m.escalated_count} Escalated
                 </span>
               )}
-              {m.status !== 'Ended' ? (
+              {m.status !== 'Ended' && m.meeting_mode !== 'offline' ? (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -1310,7 +1673,9 @@ export function MeetingsPage({
                   <Video className="h-3.5 w-3.5" /> Join Video Call
                 </button>
               ) : (
-                <span className="ml-auto font-bold text-sky-700">View Notes &amp; Tasks →</span>
+                <span className={`ml-auto font-bold ${m.meeting_mode === 'offline' ? 'text-indigo-700' : 'text-sky-700'}`}>
+                  {m.meeting_mode === 'offline' && m.status !== 'Ended' ? 'Open Notes & Tasks →' : 'View Notes & Tasks →'}
+                </span>
               )}
             </div>
           </div>
@@ -1321,13 +1686,56 @@ export function MeetingsPage({
       {/* Create Meeting Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <form onSubmit={createMeeting} className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl space-y-4">
+          <form onSubmit={createMeeting} className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-slate-900">Schedule New Meeting</h2>
+              <h2 className="text-lg font-bold text-slate-900">
+                {newMode === 'offline' ? 'Schedule Offline / In-Person Meeting' : 'Schedule New Meeting'}
+              </h2>
               <button type="button" onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-700">
                 <X className="h-5 w-5" />
               </button>
             </div>
+
+            {/* Meeting Mode Toggle: Online vs Offline */}
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setNewMode('online')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition ${
+                  newMode === 'online'
+                    ? 'bg-white text-[#0E72ED] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Video className="h-3.5 w-3.5" /> Online (Video Call)
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewMode('offline')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition ${
+                  newMode === 'offline'
+                    ? 'bg-white text-indigo-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <MapPin className="h-3.5 w-3.5" /> Offline (In-Person)
+              </button>
+            </div>
+
+            {newMode === 'offline' && (
+              <div>
+                <label className="text-xs font-bold text-slate-700">Location / Meeting Room (Optional)</label>
+                <input
+                  value={newLocation}
+                  onChange={(e) => setNewLocation(e.target.value)}
+                  placeholder="e.g., Main Conference Room, 2nd Floor / Site Office"
+                  className="mt-1 w-full rounded-lg border border-indigo-200 bg-indigo-50/30 px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+                <p className="mt-1 text-[10.5px] text-slate-500">
+                  No video call needed — take notes, save exact start/end time, mark attendance, and assign tasks directly.
+                </p>
+              </div>
+            )}
 
             {canScheduleAllHeads && (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

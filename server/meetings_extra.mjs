@@ -141,34 +141,77 @@ function formatIcsUtc(date) {
   );
 }
 
-export function buildIcsCalendar(meeting, origin) {
+export function buildIcsCalendar(meeting, origin, options = {}) {
+  const { host = null, attendees = [], method = 'PUBLISH' } = options;
+  const isOffline = meeting.meeting_mode === 'offline';
   const start = new Date(meeting.scheduled_at);
-  const end = new Date(start.getTime() + 60 * 60 * 1000);
-  const joinUrl = `${origin}/?meeting=${meeting.id}`;
+  const durationMin = Math.max(5, Number(meeting.duration_minutes) || 60);
+  const end = new Date(start.getTime() + durationMin * 60 * 1000);
+  const appUrl = `${origin}/?meeting=${encodeURIComponent(meeting.id)}`;
+  const venue = String(meeting.location || '').trim();
   const agenda = JSON.parse(meeting.agenda_items_json || '[]');
   const agendaText = agenda.length
     ? `Agenda:\n${agenda.map((a, i) => `${i + 1}. ${a.title} (${a.durationMin}m)`).join('\n')}`
     : 'Agenda to be finalized.';
-  const desc = `Layer ${meeting.layer} Meeting (${meeting.cadence})\nJoin Video Call: ${joinUrl}\n\n${agendaText}`;
+  const typeLabel =
+    Number(meeting.hod_only) === 1
+      ? 'All Department Heads Only'
+      : Number(meeting.gm_hod_only) === 1
+      ? 'GM & HOD Only'
+      : `Layer ${meeting.layer} Meeting`;
+  const modeLabel = isOffline ? 'In-Person (Offline)' : 'Online Video Call';
+  const desc = isOffline
+    ? `${typeLabel} — ${modeLabel} (${meeting.cadence})${venue ? `\nLocation: ${venue}` : ''}\nNotes & Tasks: ${appUrl}\n\n${agendaText}`
+    : `${typeLabel} (${meeting.cadence})\nJoin Video Call: ${appUrl}\n\n${agendaText}`;
 
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//MeetGov//Meeting Governance Hub//EN',
     'CALSCALE:GREGORIAN',
-    'METHOD:PUBLISH',
+    `METHOD:${method === 'REQUEST' ? 'REQUEST' : 'PUBLISH'}`,
     'BEGIN:VEVENT',
     `UID:${meeting.id}@meetgov.local`,
     `DTSTAMP:${formatIcsUtc(new Date())}`,
     `DTSTART:${formatIcsUtc(start)}`,
     `DTEND:${formatIcsUtc(end)}`,
-    `SUMMARY:${escapeIcs(`[Layer ${meeting.layer}] ${meeting.title}`)}`,
+    'SEQUENCE:0',
+    'STATUS:CONFIRMED',
+    `SUMMARY:${escapeIcs(`[${typeLabel}${isOffline ? ' · In-Person' : ''}] ${meeting.title}`)}`,
     `DESCRIPTION:${escapeIcs(desc)}`,
-    `LOCATION:${escapeIcs(joinUrl)}`,
-    `URL:${joinUrl}`,
-    'END:VEVENT',
-    'END:VCALENDAR',
+    `LOCATION:${escapeIcs(isOffline ? venue || 'In-Person Meeting' : appUrl)}`,
+    `URL:${appUrl}`,
   ];
+
+  if (host?.email) {
+    lines.push(`ORGANIZER;CN=${escapeIcs(host.name || host.email)}:mailto:${host.email}`);
+  }
+  const seenEmails = new Set();
+  for (const att of attendees) {
+    if (!att?.email) continue;
+    const em = String(att.email).toLowerCase();
+    if (seenEmails.has(em)) continue;
+    seenEmails.add(em);
+    lines.push(
+      `ATTENDEE;CN=${escapeIcs(att.name || em)};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${em}`
+    );
+  }
+
+  // Built-in popup reminders (1 hour before & 15 minutes before — no Calendar API needed!)
+  lines.push(
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    `DESCRIPTION:${escapeIcs(`Reminder (1 hr): ${meeting.title}`)}`,
+    'TRIGGER:-PT60M',
+    'END:VALARM',
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    `DESCRIPTION:${escapeIcs(`Starting in 15 min: ${meeting.title}`)}`,
+    'TRIGGER:-PT15M',
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR'
+  );
   return lines.join('\r\n');
 }
 
@@ -188,8 +231,16 @@ function fmtDuration(sec) {
 }
 
 export function buildMinutesHtml({ orgName, meeting, notes, tasks, attendance, recordings }) {
+  const isOffline = meeting.meeting_mode === 'offline';
   const sched = new Date(meeting.scheduled_at).toLocaleString();
+  const started = meeting.started_at ? new Date(meeting.started_at).toLocaleString() : '—';
   const ended = meeting.ended_at ? new Date(meeting.ended_at).toLocaleString() : 'Active / Scheduled';
+  const computedMin =
+    meeting.duration_minutes != null && meeting.duration_minutes !== ''
+      ? Number(meeting.duration_minutes)
+      : meeting.started_at && meeting.ended_at
+      ? Math.max(0, Math.round((new Date(meeting.ended_at).getTime() - new Date(meeting.started_at).getTime()) / 60000))
+      : null;
   const agendaRows = (meeting.agenda_items || [])
     .map(
       (ag) =>
@@ -205,12 +256,12 @@ export function buildMinutesHtml({ orgName, meeting, notes, tasks, attendance, r
             <td><strong>${escHtml(a.user?.name || 'Participant')}</strong></td>
             <td>${escHtml(a.user?.title || a.user?.org_role || '')}</td>
             <td>${escHtml(new Date(a.joined_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</td>
-            <td>${a.left_at ? escHtml(new Date(a.left_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) : 'In call'}</td>
-            <td>${fmtDuration(a.duration_sec)}</td>
+            <td>${a.left_at ? escHtml(new Date(a.left_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) : isOffline ? 'Attended' : 'In call'}</td>
+            <td>${a.duration_sec > 0 ? fmtDuration(a.duration_sec) : isOffline ? 'Present' : '0s'}</td>
           </tr>`
         )
         .join('')
-    : '<tr><td colspan="5" style="text-align:center;color:#64748b;">No video attendance logged yet.</td></tr>';
+    : `<tr><td colspan="5" style="text-align:center;color:#64748b;">${isOffline ? 'No in-person attendance recorded yet.' : 'No video attendance logged yet.'}</td></tr>`;
 
   const noteRows = notes.length
     ? notes
@@ -276,11 +327,13 @@ export function buildMinutesHtml({ orgName, meeting, notes, tasks, attendance, r
     <button class="print-btn" onclick="window.print()">Save / Print as PDF</button>
   </div>
   <div class="header">
-    <span class="badge">${escHtml(orgName)} · Layer ${meeting.layer} · ${escHtml(meeting.status)}</span>
+    <span class="badge">${escHtml(orgName)} · Layer ${meeting.layer} · ${isOffline ? 'In-Person (Offline)' : 'Online Video'} · ${escHtml(meeting.status)}</span>
     <h1>${escHtml(meeting.title)}</h1>
     <div class="meta">
       <strong>Scheduled:</strong> ${escHtml(sched)} &nbsp;|&nbsp;
-      <strong>Ended:</strong> ${escHtml(ended)} &nbsp;|&nbsp;
+      <strong>Started:</strong> ${escHtml(started)} &nbsp;|&nbsp;
+      <strong>Ended:</strong> ${escHtml(ended)}${computedMin !== null ? ` &nbsp;|&nbsp; <strong>Duration:</strong> ${computedMin} min` : ''}
+      ${isOffline && meeting.location ? `<br/><strong>Location / Venue:</strong> ${escHtml(meeting.location)}` : ''}<br/>
       <strong>Host:</strong> ${escHtml(meeting.host?.name || '')} &nbsp;|&nbsp;
       <strong>Coordinator:</strong> ${escHtml(meeting.coordinator?.name || '')}
     </div>
@@ -288,9 +341,9 @@ export function buildMinutesHtml({ orgName, meeting, notes, tasks, attendance, r
   ${meeting.summary ? `<div class="summary-box"><strong>Closing Summary:</strong> ${escHtml(meeting.summary)}</div>` : ''}
   <h2>1. Agenda</h2>
   ${agendaRows ? `<ul>${agendaRows}</ul>` : '<p class="muted">No agenda items listed.</p>'}
-  <h2>2. Video Call Attendance Log</h2>
+  <h2>2. ${isOffline ? 'In-Person Attendance Log' : 'Video Call Attendance Log'}</h2>
   <table>
-    <thead><tr><th>Participant</th><th>Role / Title</th><th>Joined</th><th>Left</th><th>Duration</th></tr></thead>
+    <thead><tr><th>Participant</th><th>Role / Title</th><th>${isOffline ? 'Check-in' : 'Joined'}</th><th>${isOffline ? 'Status' : 'Left'}</th><th>Duration</th></tr></thead>
     <tbody>${attendanceRows}</tbody>
   </table>
   <h2>3. Meeting Notes &amp; Decisions</h2>
@@ -300,8 +353,7 @@ export function buildMinutesHtml({ orgName, meeting, notes, tasks, attendance, r
     <thead><tr><th>ID</th><th>Deliverable</th><th>Owner</th><th>Priority</th><th>Due Date</th><th>Status</th></tr></thead>
     <tbody>${taskRows}</tbody>
   </table>
-  <h2>5. Meeting Recordings</h2>
-  ${recRows}
+  ${!isOffline || recordings.length > 0 ? `<h2>5. Meeting Recordings</h2>${recRows}` : ''}
   <script>if (location.search.includes('print=1')) { window.addEventListener('load', () => setTimeout(() => window.print(), 250)); }</script>
 </body>
 </html>`;

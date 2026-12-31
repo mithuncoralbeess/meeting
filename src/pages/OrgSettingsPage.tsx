@@ -27,6 +27,23 @@ export function OrgSettingsPage({ currentUser, users, departments, settings, onU
   const [waToken, setWaToken] = useState(settings.whatsapp_access_token || '');
   const [waCountryCode, setWaCountryCode] = useState(settings.whatsapp_default_country_code || '91');
   const [publicAppUrl, setPublicAppUrl] = useState(settings.public_app_url || '');
+  const [msEnabled, setMsEnabled] = useState(Boolean(settings.microsoft_enabled));
+  const [msTenantId, setMsTenantId] = useState(settings.microsoft_tenant_id || 'common');
+  const [msClientId, setMsClientId] = useState(settings.microsoft_client_id || '');
+  const [msClientSecret, setMsClientSecret] = useState(settings.microsoft_client_secret || '');
+  const [msDomain, setMsDomain] = useState(settings.microsoft_allowed_domain || '');
+  const [oidcEnabled, setOidcEnabled] = useState(Boolean(settings.oidc_enabled));
+  const [oidcLabel, setOidcLabel] = useState(settings.oidc_label || 'Company SSO');
+  const [oidcIssuer, setOidcIssuer] = useState(settings.oidc_issuer || '');
+  const [oidcClientId, setOidcClientId] = useState(settings.oidc_client_id || '');
+  const [oidcClientSecret, setOidcClientSecret] = useState(settings.oidc_client_secret || '');
+  const [oidcDomain, setOidcDomain] = useState(settings.oidc_allowed_domain || '');
+  const [emailEnabled, setEmailEnabled] = useState(Boolean(settings.email_enabled));
+  const [emailFrom, setEmailFrom] = useState(settings.email_from || 'MeetGov <onboarding@resend.dev>');
+  const [resendKey, setResendKey] = useState(settings.resend_api_key || '');
+  const [backups, setBackups] = useState<{ name: string; size_bytes: number; created_at: string }[]>([]);
+  const [emailTestMsg, setEmailTestMsg] = useState('');
+  const [backupMsg, setBackupMsg] = useState('');
   const [onTime, setOnTime] = useState(settings.kpi_on_time_target);
   const [overdue, setOverdue] = useState(settings.kpi_overdue_target);
   const [avgDays, setAvgDays] = useState(settings.kpi_avg_days_overdue_target);
@@ -64,6 +81,15 @@ export function OrgSettingsPage({ currentUser, users, departments, settings, onU
       setUDept(departments[0].id);
     }
   }, [departments, uDept]);
+
+  useEffect(() => {
+    if (isAdmin) {
+      api
+        .get<{ backups: { name: string; size_bytes: number; created_at: string }[] }>('/api/admin/backups')
+        .then((r) => setBackups(r.backups || []))
+        .catch(() => {});
+    }
+  }, [isAdmin]);
 
   function startEditUser(u: User) {
     setEditingUserId(u.id);
@@ -140,6 +166,20 @@ export function OrgSettingsPage({ currentUser, users, departments, settings, onU
         whatsapp_access_token: waToken,
         whatsapp_default_country_code: waCountryCode,
         public_app_url: publicAppUrl,
+        microsoft_enabled: msEnabled,
+        microsoft_tenant_id: msTenantId,
+        microsoft_client_id: msClientId,
+        microsoft_client_secret: msClientSecret,
+        microsoft_allowed_domain: msDomain,
+        oidc_enabled: oidcEnabled,
+        oidc_label: oidcLabel,
+        oidc_issuer: oidcIssuer,
+        oidc_client_id: oidcClientId,
+        oidc_client_secret: oidcClientSecret,
+        oidc_allowed_domain: oidcDomain,
+        email_enabled: emailEnabled,
+        email_from: emailFrom,
+        resend_api_key: resendKey,
         kpi_on_time_target: onTime,
         kpi_overdue_target: overdue,
         kpi_avg_days_overdue_target: avgDays,
@@ -803,6 +843,235 @@ export function OrgSettingsPage({ currentUser, users, departments, settings, onU
                 placeholder="https://your-app.onrender.com"
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-emerald-600 focus:outline-none"
               />
+            </div>
+          </div>
+        </div>
+
+        {/* Enterprise SSO: Microsoft 365 / Entra ID */}
+        <div className="rounded-2xl border border-blue-200 bg-blue-50/50 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-slate-900">
+                Microsoft 365 / Entra ID (Azure AD) SSO
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Redirect URI: <code className="font-mono font-semibold">{window.location.origin}/api/auth/sso/microsoft/callback</code>
+              </p>
+            </div>
+            <label className="flex items-center gap-2 text-xs font-bold text-[#0E72ED] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={msEnabled}
+                onChange={(e) => setMsEnabled(e.target.checked)}
+                className="h-4 w-4 accent-[#0E72ED]"
+              />
+              Enable Microsoft SSO
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Tenant ID</label>
+              <input
+                value={msTenantId}
+                onChange={(e) => setMsTenantId(e.target.value)}
+                placeholder="common or tenant UUID"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Application (Client) ID</label>
+              <input
+                value={msClientId}
+                onChange={(e) => setMsClientId(e.target.value)}
+                placeholder="xxxxxxxx-xxxx-..."
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Client Secret</label>
+              <input
+                type="password"
+                value={msClientSecret}
+                onChange={(e) => setMsClientSecret(e.target.value)}
+                placeholder="••••••••"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Allowed Domain (Optional)</label>
+              <input
+                value={msDomain}
+                onChange={(e) => setMsDomain(e.target.value)}
+                placeholder="e.g., coralbees.com"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Enterprise SSO: Generic OIDC (Okta, Keycloak, Auth0, OneLogin, Authentik) */}
+        <div className="rounded-2xl border border-slate-200 bg-[#f8f9fc] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-slate-900">
+                Generic Enterprise OIDC SSO (Okta / Keycloak / Auth0)
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Redirect URI: <code className="font-mono font-semibold">{window.location.origin}/api/auth/sso/oidc/callback</code>
+              </p>
+            </div>
+            <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={oidcEnabled}
+                onChange={(e) => setOidcEnabled(e.target.checked)}
+                className="h-4 w-4 accent-slate-900"
+              />
+              Enable OIDC SSO
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Button Label</label>
+              <input
+                value={oidcLabel}
+                onChange={(e) => setOidcLabel(e.target.value)}
+                placeholder="Company SSO"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label className="text-[11px] font-bold text-slate-600">Issuer Discovery URL</label>
+              <input
+                value={oidcIssuer}
+                onChange={(e) => setOidcIssuer(e.target.value)}
+                placeholder="https://your-org.okta.com/oauth2/default"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Client ID</label>
+              <input
+                value={oidcClientId}
+                onChange={(e) => setOidcClientId(e.target.value)}
+                placeholder="oidc-client-id"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-slate-600">Client Secret</label>
+              <input
+                type="password"
+                value={oidcClientSecret}
+                onChange={(e) => setOidcClientSecret(e.target.value)}
+                placeholder="••••••••"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-2">
+              <label className="text-[11px] font-bold text-slate-600">Allowed Domain (Optional)</label>
+              <input
+                value={oidcDomain}
+                onChange={(e) => setOidcDomain(e.target.value)}
+                placeholder="e.g., coralbees.com"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Real Email Delivery (Resend API) + Automated DB Backups */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200 bg-[#f8f9fc] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-slate-900">Real Email Delivery (Resend API)</div>
+                <p className="text-[11px] text-slate-500">Sends assignment alerts, escalations &amp; password resets over HTTPS.</p>
+              </div>
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={emailEnabled}
+                  onChange={(e) => setEmailEnabled(e.target.checked)}
+                  className="h-4 w-4 accent-[#0E72ED]"
+                />
+                Enabled
+              </label>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <input
+                value={emailFrom}
+                onChange={(e) => setEmailFrom(e.target.value)}
+                placeholder="MeetGov <onboarding@resend.dev>"
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#0E72ED] focus:outline-none"
+              />
+              <input
+                type="password"
+                value={resendKey}
+                onChange={(e) => setResendKey(e.target.value)}
+                placeholder="re_xxxxxxxx (Resend API Key)"
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono focus:border-[#0E72ED] focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setEmailTestMsg('');
+                  setErrMsg('');
+                  try {
+                    const r = await api.post<{ to: string }>('/api/settings/test-email', {});
+                    setEmailTestMsg(`Test email sent to ${r.to}!`);
+                  } catch (e: any) {
+                    setErrMsg(e.message);
+                  }
+                }}
+                className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+              >
+                Send Test Email
+              </button>
+              {emailTestMsg && <span className="text-[11px] font-semibold text-emerald-700">{emailTestMsg}</span>}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-[#f8f9fc] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-slate-900">Automated Database Backups</div>
+                <p className="text-[11px] text-slate-500">Runs daily at 03:00 via SQLite hot snapshot (keeps last 7).</p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBackupMsg('');
+                  setErrMsg('');
+                  try {
+                    const r = await api.post<{ backup: { name: string }; backups: { name: string; size_bytes: number; created_at: string }[] }>('/api/admin/backup', {});
+                    setBackups(r.backups || []);
+                    setBackupMsg(`Saved ${r.backup.name}`);
+                  } catch (e: any) {
+                    setErrMsg(e.message);
+                  }
+                }}
+                className="rounded-full bg-[#0E72ED] px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-[#2681F2]"
+              >
+                Backup Now
+              </button>
+            </div>
+            {backupMsg && <div className="text-[11px] font-semibold text-emerald-700">{backupMsg}</div>}
+            <div className="max-h-24 overflow-y-auto space-y-1 text-[11px]">
+              {backups.length === 0 ? (
+                <p className="text-slate-400">No backups created yet.</p>
+              ) : (
+                backups.map((b) => (
+                  <div key={b.name} className="flex items-center justify-between rounded-lg bg-white px-2.5 py-1 border border-slate-100">
+                    <span className="truncate font-mono text-slate-700">{b.name}</span>
+                    <span className="shrink-0 text-slate-400 ml-2">{Math.max(1, Math.round(b.size_bytes / 1024))} KB</span>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

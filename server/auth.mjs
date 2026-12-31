@@ -22,7 +22,34 @@ function loadOrCreateSecret() {
 }
 
 const SESSION_SECRET = loadOrCreateSecret();
+export const SESSION_SECRET_VALUE = SESSION_SECRET;
 export const SESSION_COOKIE = 'meetgov_session';
+
+export function signCustomToken(data, ttlMs = 10 * 60 * 1000) {
+  const payload = Buffer.from(
+    JSON.stringify({ ...data, iat: Date.now(), exp: Date.now() + ttlMs })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyCustomToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (parsed.exp && Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 export function signSessionToken(userId) {
   const payload = Buffer.from(

@@ -1,5 +1,6 @@
 import cron from 'node-cron';
 import { db } from './db.mjs';
+import { createDatabaseBackup } from './backup.mjs';
 import {
   computeKPIs,
   createNotificationEvent,
@@ -224,6 +225,15 @@ export function startSchedulers() {
       generateWeeklySundayDigest();
     } catch (err) {
       console.error('Weekly digest error:', err);
+    }
+  });
+
+  // Daily SQLite hot backup at 03:00 (retains last 7 snapshots)
+  cron.schedule('0 3 * * *', () => {
+    try {
+      createDatabaseBackup({ keepLast: 7 });
+    } catch (err) {
+      console.error('Database backup error:', err);
     }
   });
 }

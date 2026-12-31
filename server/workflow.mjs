@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db } from './db.mjs';
+import { queueEmailDelivery } from './mailer.mjs';
 
 export function uid(prefix = 'id') {
   return `${prefix}-${crypto.randomBytes(5).toString('hex')}`;
@@ -89,7 +90,7 @@ export function generateActionId() {
 
 export function getUsersMap() {
   const rows = db.prepare(`
-    SELECT u.id, u.name, u.email, u.title, u.org_role, u.department_id, u.manager_id, u.avatar_color, u.avatar_url, u.phone,
+    SELECT u.id, u.name, u.email, u.title, u.org_role, u.department_id, u.manager_id, u.avatar_color, u.avatar_url, u.phone, u.totp_enabled,
            d.name AS department_name, d.code AS department_code
     FROM users u
     LEFT JOIN departments d ON d.id = u.department_id
@@ -374,6 +375,9 @@ export function createNotificationEvent({
     body,
     now
   );
+  if (String(channel || '').toLowerCase().includes('email') && Array.isArray(recipients) && recipients.length > 0) {
+    queueEmailDelivery({ to: recipients, subject, text: body });
+  }
   return id;
 }
 

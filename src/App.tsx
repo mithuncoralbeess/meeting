@@ -17,6 +17,7 @@ import { UserAvatar } from './components/StatusBadges';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { PersistentAlertDrawer } from './components/PersistentAlertDrawer';
 import { ActionDetailModal } from './components/ActionDetailModal';
+import { SecurityModal } from './components/SecurityModal';
 import { DashboardPage } from './pages/DashboardPage';
 import { MeetingsPage } from './pages/MeetingsPage';
 import { ActionsPage } from './pages/ActionsPage';
@@ -75,7 +76,18 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [roleMenuOpen, setRoleMenuOpen] = useState(false);
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
   const [loadError, setLoadError] = useState('');
 
   // First-time workspace setup state (zero dummy data)
@@ -90,8 +102,14 @@ export default function App() {
   const [setupBusy, setSetupBusy] = useState(false);
   const [setupErr, setSetupErr] = useState('');
 
-  // Standard email/password Sign In & Sign Up state
-  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  // Standard email/password Sign In, Sign Up, Forgot/Reset Password & 2FA state
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'forgot' | 'reset' | '2fa'>(() =>
+    new URLSearchParams(window.location.search).get('reset_token') ? 'reset' : 'login'
+  );
+  const [resetToken] = useState(() => new URLSearchParams(window.location.search).get('reset_token') || '');
+  const [tfaChallenge, setTfaChallenge] = useState('');
+  const [tfaCode, setTfaCode] = useState('');
+  const [loginInfo, setLoginInfo] = useState('');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [signupName, setSignupName] = useState('');
@@ -99,7 +117,15 @@ export default function App() {
   const [signupPhone, setSignupPhone] = useState('');
   const [signupDeptId, setSignupDeptId] = useState('');
   const [publicDepts, setPublicDepts] = useState<{ id: string; name: string }[]>([]);
-  const [loginErr, setLoginErr] = useState('');
+  const [loginErr, setLoginErr] = useState(() => {
+    const err = new URLSearchParams(window.location.search).get('sso_error');
+    if (err) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('sso_error');
+      window.history.replaceState({}, '', url.pathname + url.search);
+    }
+    return err || '';
+  });
   const [loginBusy, setLoginBusy] = useState(false);
 
   useEffect(() => {
@@ -354,9 +380,12 @@ export default function App() {
     );
   }
 
-  // Sign-In / Sign-Up Screen (Google Sign-In + Email/Password)
+  // Sign-In / Sign-Up / Reset / 2FA Screen
   if (boot.needsAuth) {
     const isSignup = authMode === 'signup';
+    const isForgot = authMode === 'forgot';
+    const isReset = authMode === 'reset';
+    const is2fa = authMode === '2fa';
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#f4f6fc] p-6">
         <div className="w-full max-w-md rounded-[28px] bg-white p-8 shadow-[0_12px_40px_rgba(15,23,42,0.06)] space-y-5">
@@ -365,12 +394,24 @@ export default function App() {
               <Users className="h-6 w-6" />
             </div>
             <h1 className="mt-3 text-xl font-extrabold text-slate-900">
-              {isSignup
+              {is2fa
+                ? 'Two-Factor Verification'
+                : isReset
+                ? 'Set a New Password'
+                : isForgot
+                ? 'Reset your password'
+                : isSignup
                 ? `Create your ${boot.settings?.org_name || 'MeetGov'} account`
                 : `Sign in to ${boot.settings?.org_name || 'MeetGov'}`}
             </h1>
             <p className="mt-1 text-xs text-slate-500">
-              {isSignup
+              {is2fa
+                ? 'Enter the 6-digit code from your Authenticator app or a backup code.'
+                : isReset
+                ? 'Choose a strong password (at least 6 characters).'
+                : isForgot
+                ? 'Enter your account email to receive a password reset link.'
+                : isSignup
                 ? 'Join your department workspace to attend meetings and track tasks.'
                 : 'Continue with Google or sign in with your work email and password.'}
             </p>
@@ -381,9 +422,14 @@ export default function App() {
               {loginErr}
             </div>
           )}
+          {loginInfo && (
+            <div className="rounded-xl bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-700 break-all">
+              {loginInfo}
+            </div>
+          )}
 
-          {!isSignup && (
-            <>
+          {authMode === 'login' && (
+            <div className="space-y-2.5">
               <GoogleSignInButton
                 googleClientId={boot.googleClientId || ''}
                 onSuccess={() => bump()}
@@ -391,12 +437,37 @@ export default function App() {
                 onClientIdSaved={bump}
               />
 
-              <div className="flex items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              {boot.sso?.microsoft_enabled && (
+                <a
+                  href="/api/auth/sso/microsoft/start"
+                  className="btn-tactile flex w-full items-center justify-center gap-3 rounded-full border border-slate-200 bg-white px-5 py-2.5 text-xs font-bold text-slate-700 shadow-xs hover:bg-slate-50"
+                >
+                  <svg className="h-4 w-4" viewBox="0 0 21 21" aria-hidden="true">
+                    <rect x="1" y="1" width="9" height="9" fill="#f25022" />
+                    <rect x="11" y="1" width="9" height="9" fill="#7fba00" />
+                    <rect x="1" y="11" width="9" height="9" fill="#00a4ef" />
+                    <rect x="11" y="11" width="9" height="9" fill="#ffb900" />
+                  </svg>
+                  Continue with Microsoft 365
+                </a>
+              )}
+
+              {boot.sso?.oidc_enabled && (
+                <a
+                  href="/api/auth/sso/oidc/start"
+                  className="btn-tactile flex w-full items-center justify-center gap-2.5 rounded-full border border-slate-200 bg-slate-900 px-5 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-slate-800"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  Continue with {boot.sso.oidc_label || 'Company SSO'}
+                </a>
+              )}
+
+              <div className="flex items-center gap-3 pt-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 <span className="h-px flex-1 bg-slate-200" />
                 or sign in with email
                 <span className="h-px flex-1 bg-slate-200" />
               </div>
-            </>
+            </div>
           )}
 
           <form
@@ -404,8 +475,29 @@ export default function App() {
               e.preventDefault();
               setLoginBusy(true);
               setLoginErr('');
+              setLoginInfo('');
               try {
-                if (isSignup) {
+                if (is2fa) {
+                  await api.post('/api/auth/2fa/verify', { challengeToken: tfaChallenge, code: tfaCode });
+                  setTfaCode('');
+                  setTfaChallenge('');
+                  setAuthMode('login');
+                  bump();
+                } else if (isReset) {
+                  const res = await api.post<{ message: string }>('/api/auth/reset-password', {
+                    token: resetToken,
+                    new_password: loginPassword,
+                  });
+                  setLoginPassword('');
+                  setLoginInfo(res.message);
+                  window.history.replaceState({}, '', '/');
+                  setAuthMode('login');
+                } else if (isForgot) {
+                  const res = await api.post<{ message: string; dev_reset_url?: string }>('/api/auth/forgot-password', {
+                    email: loginEmail,
+                  });
+                  setLoginInfo(res.dev_reset_url ? `${res.message} Dev link: ${res.dev_reset_url}` : res.message);
+                } else if (isSignup) {
                   await api.post('/api/auth/signup', {
                     name: signupName,
                     email: loginEmail,
@@ -417,14 +509,21 @@ export default function App() {
                   setSignupName('');
                   setSignupTitle('');
                   setSignupPhone('');
+                  setLoginPassword('');
+                  bump();
                 } else {
-                  await api.post('/api/auth/login', {
+                  const res = await api.post<{ requires2FA?: boolean; challengeToken?: string }>('/api/auth/login', {
                     email: loginEmail,
                     password: loginPassword,
                   });
+                  setLoginPassword('');
+                  if (res?.requires2FA && res.challengeToken) {
+                    setTfaChallenge(res.challengeToken);
+                    setAuthMode('2fa');
+                  } else {
+                    bump();
+                  }
                 }
-                setLoginPassword('');
-                bump();
               } catch (err: any) {
                 setLoginErr(err.message);
               } finally {
@@ -433,6 +532,19 @@ export default function App() {
             }}
             className="space-y-3.5"
           >
+            {is2fa && (
+              <div>
+                <label className="text-xs font-bold text-slate-700">Authenticator or Backup Code</label>
+                <input
+                  required
+                  value={tfaCode}
+                  onChange={(e) => setTfaCode(e.target.value)}
+                  placeholder="123456 or ABCD-1234"
+                  autoFocus
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-center font-mono text-sm tracking-widest focus:border-[#0E72ED] focus:outline-none"
+                />
+              </div>
+            )}
             {isSignup && (
               <div>
                 <label className="text-xs font-bold text-slate-700">Full Name</label>
@@ -445,29 +557,50 @@ export default function App() {
                 />
               </div>
             )}
-            <div>
-              <label className="text-xs font-bold text-slate-700">Email Address</label>
-              <input
-                type="email"
-                required
-                value={loginEmail}
-                onChange={(e) => setLoginEmail(e.target.value)}
-                placeholder="you@company.com"
-                className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="text-xs font-bold text-slate-700">Password</label>
-              <input
-                type="password"
-                required={isSignup}
-                minLength={isSignup ? 6 : undefined}
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                placeholder={isSignup ? 'At least 6 characters' : 'Enter your password'}
-                className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
-              />
-            </div>
+            {!is2fa && !isReset && (
+              <div>
+                <label className="text-xs font-bold text-slate-700">Email Address</label>
+                <input
+                  type="email"
+                  required
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  placeholder="you@company.com"
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+                />
+              </div>
+            )}
+            {!is2fa && !isForgot && (
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-slate-700">
+                    {isReset ? 'New Password' : 'Password'}
+                  </label>
+                  {authMode === 'login' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('forgot');
+                        setLoginErr('');
+                        setLoginInfo('');
+                      }}
+                      className="text-[11px] font-bold text-[#0E72ED] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  required={isSignup || isReset}
+                  minLength={isSignup || isReset ? 6 : undefined}
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder={isSignup || isReset ? 'At least 6 characters' : 'Enter your password'}
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:border-[#0E72ED] focus:outline-none"
+                />
+              </div>
+            )}
             {isSignup && (
               <>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -513,9 +646,13 @@ export default function App() {
               className="btn-tactile w-full rounded-full bg-[#0E72ED] py-3 text-sm font-bold text-white shadow-md hover:bg-[#2681F2] disabled:opacity-50"
             >
               {loginBusy
-                ? isSignup
-                  ? 'Creating account...'
-                  : 'Signing in...'
+                ? 'Please wait...'
+                : is2fa
+                ? 'Verify & Sign In'
+                : isReset
+                ? 'Save New Password'
+                : isForgot
+                ? 'Send Reset Link'
                 : isSignup
                 ? 'Create Account'
                 : 'Sign In'}
@@ -523,20 +660,18 @@ export default function App() {
           </form>
 
           <div className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500">
-            {isSignup ? (
-              <>
-                Already have an account?{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('login');
-                    setLoginErr('');
-                  }}
-                  className="font-bold text-[#0E72ED] hover:underline"
-                >
-                  Sign in
-                </button>
-              </>
+            {authMode !== 'login' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setLoginErr('');
+                  setLoginInfo('');
+                }}
+                className="font-bold text-[#0E72ED] hover:underline"
+              >
+                ← Back to Sign in
+              </button>
             ) : (
               <>
                 Don&apos;t have an account?{' '}
@@ -545,6 +680,7 @@ export default function App() {
                   onClick={() => {
                     setAuthMode('signup');
                     setLoginErr('');
+                    setLoginInfo('');
                   }}
                   className="font-bold text-[#0E72ED] hover:underline"
                 >
@@ -667,7 +803,29 @@ export default function App() {
                     </div>
                   </>
                 )}
-                <div className="mt-2.5 border-t border-slate-100 pt-2">
+                <div className="mt-2.5 space-y-1.5 border-t border-slate-100 pt-2">
+                  <button
+                    onClick={() => {
+                      setRoleMenuOpen(false);
+                      setSecurityOpen(true);
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-50 py-2 text-xs font-bold text-[#0E72ED] hover:bg-blue-100"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" /> Security &amp; 2FA
+                  </button>
+                  {installPrompt && (
+                    <button
+                      onClick={async () => {
+                        setRoleMenuOpen(false);
+                        installPrompt.prompt();
+                        await installPrompt.userChoice.catch(() => {});
+                        setInstallPrompt(null);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-50 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                    >
+                      Install MeetGov App
+                    </button>
+                  )}
                   <button
                     onClick={handleSignOut}
                     className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-50 py-2 text-xs font-bold text-[#ef4444] hover:bg-rose-100"
@@ -802,6 +960,14 @@ export default function App() {
         onUpdated={bump}
         onSelectAction={(id) => setSelectedActionId(id)}
       />
+
+      {securityOpen && (
+        <SecurityModal
+          currentUser={currentUser}
+          onClose={() => setSecurityOpen(false)}
+          onUpdated={bump}
+        />
+      )}
     </div>
   );
 }

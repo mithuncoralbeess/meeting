@@ -1,0 +1,54 @@
+name: MeetGov CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --include=dev
+
+      - name: Syntax check server modules
+        run: |
+          for f in server/*.mjs; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Smoke test server boot & health
+        env:
+          NODE_ENV: production
+          SESSION_SECRET: ci-smoke-secret-1234567890
+          DATA_DIR: /tmp/meetgov-ci-data
+        run: |
+          node server/index.mjs &
+          SRV_PID=$!
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:4000/api/health | grep -q '"ok":true'; then
+              echo "Health check OK"
+              kill $SRV_PID
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Server failed health check"
+          kill $SRV_PID || true
+          exit 1

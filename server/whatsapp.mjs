@@ -15,6 +15,7 @@ export function normalizePhone(raw, defaultCountryCode = '91') {
 }
 
 export function buildMeetingJoinMessage({ orgName, meeting, hostName, joinUrl }) {
+  const isOffline = meeting.meeting_mode === 'offline';
   const typeLabel =
     Number(meeting.hod_only) === 1
       ? 'All Department Heads Only'
@@ -28,14 +29,15 @@ export function buildMeetingJoinMessage({ orgName, meeting, hostName, joinUrl })
   });
 
   const lines = [
-    `*${orgName || 'MeetGov'} — Meeting Invitation*`,
+    `*${orgName || 'MeetGov'} — ${isOffline ? 'In-Person Meeting Invitation' : 'Meeting Invitation'}*`,
     ``,
     `*${meeting.title}*`,
-    `Type: ${typeLabel}`,
+    `Type: ${typeLabel}${isOffline ? ' (Offline / In-Person)' : ''}`,
     `When: ${when}`,
   ];
+  if (isOffline && meeting.location) lines.push(`Location: ${meeting.location}`);
   if (hostName) lines.push(`Host: ${hostName}`);
-  lines.push(``, `Join now: ${joinUrl}`);
+  lines.push(``, isOffline ? `Notes & Tasks: ${joinUrl}` : `Join now: ${joinUrl}`);
   return lines.join('\n');
 }
 

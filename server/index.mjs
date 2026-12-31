@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import cors from 'cors';
 import multer from 'multer';
 import path from 'node:path';
@@ -12,8 +13,19 @@ import {
   parseCookies,
   SESSION_COOKIE,
   setSessionCookie,
+  signCustomToken,
+  verifyCustomToken,
   verifySessionToken,
 } from './auth.mjs';
+import {
+  buildOtpAuthUri,
+  consumeBackupCode,
+  generateBackupCodes,
+  generateTotpSecret,
+  verifyTotpCode,
+} from './totp.mjs';
+import { isEmailDeliveryEnabled, sendEmail } from './mailer.mjs';
+import { createDatabaseBackup, listDatabaseBackups } from './backup.mjs';
 import {
   buildIcsCalendar,
   buildMinutesHtml,
@@ -45,8 +57,10 @@ import {
   uid,
 } from './workflow.mjs';
 import { generateWeeklySundayDigest, runDailySweep, startSchedulers } from './scheduler.mjs';
-import { sendMeetingWhatsAppInvites } from './whatsapp.mjs';
+import { sendMeetingWhatsAppInvites, resolveMeetingRecipients } from './whatsapp.mjs';
 import { seedDatabase } from './seed.mjs';
+import { compressRecordingFile } from './compress.mjs';
+import { beginSsoRedirect, getSsoProviderConfig, handleSsoCallback } from './sso.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -73,6 +87,22 @@ app.use((_req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self)');
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' https://accounts.google.com",
+      "style-src 'self' 'unsafe-inline' https://accounts.google.com https://fonts.googleapis.com",
+      "font-src 'self' data: https://fonts.gstatic.com",
+      "img-src 'self' data: blob: https://*.googleusercontent.com",
+      "media-src 'self' blob:",
+      "connect-src 'self' ws: wss: https://accounts.google.com https://oauth2.googleapis.com",
+      "frame-src 'self' https://accounts.google.com",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join('; ')
+  );
   if (IS_PROD) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
@@ -198,7 +228,7 @@ app.use((req, _res, next) => {
   let user = null;
   if (cookieUserId) {
     user = db.prepare(`
-      SELECT u.id, u.name, u.email, u.title, u.org_role, u.department_id, u.manager_id, u.avatar_color, u.avatar_url, u.phone,
+      SELECT u.id, u.name, u.email, u.title, u.org_role, u.department_id, u.manager_id, u.avatar_color, u.avatar_url, u.phone, u.totp_enabled,
              d.name AS department_name, d.code AS department_code
       FROM users u
       LEFT JOIN departments d ON d.id = u.department_id
@@ -570,14 +600,36 @@ app.delete('/api/users/:id', requireSuperAdmin, (req, res) => {
 
 app.get('/api/auth/config', (_req, res) => {
   const s = getSettings();
+  const msCfg = getSsoProviderConfig('microsoft');
+  const oidcCfg = getSsoProviderConfig('oidc');
   const departments = db
     .prepare("SELECT id, name FROM departments WHERE code != 'MANAGE' ORDER BY name ASC")
     .all();
   res.json({
     google_client_id: getGoogleClientId(),
     google_allowed_domain: s.google_allowed_domain || '',
+    microsoft_enabled: Boolean(msCfg?.enabled),
+    oidc_enabled: Boolean(oidcCfg?.enabled),
+    oidc_label: oidcCfg?.label || 'Company SSO',
     departments,
   });
+});
+
+// Enterprise SSO (Microsoft 365 / Entra ID + Generic OIDC Authorization Code + PKCE)
+app.get('/api/auth/sso/:provider/start', authRateLimit, (req, res) => {
+  const provider = String(req.params.provider || '').toLowerCase();
+  if (!['microsoft', 'oidc'].includes(provider)) {
+    return res.status(404).json({ error: 'Unknown SSO provider.' });
+  }
+  return beginSsoRedirect(req, res, provider);
+});
+
+app.get('/api/auth/sso/:provider/callback', authRateLimit, (req, res) => {
+  const provider = String(req.params.provider || '').toLowerCase();
+  if (!['microsoft', 'oidc'].includes(provider)) {
+    return res.status(404).json({ error: 'Unknown SSO provider.' });
+  }
+  return handleSsoCallback(req, res, provider, setSessionCookie);
 });
 
 app.post('/api/auth/google-config', (req, res) => {
@@ -710,9 +762,189 @@ app.post('/api/auth/login', authRateLimit, (req, res) => {
       } catch {}
     }
   }
-  const { password_hash, ...safeUser } = row;
+  const { password_hash, totp_secret, totp_pending_secret, totp_backup_codes_json, ...safeUser } = row;
+  if (Number(row.totp_enabled) === 1 && row.totp_secret) {
+    const challengeToken = signCustomToken({ purpose: '2fa', uid: row.id }, 5 * 60 * 1000);
+    return res.json({ requires2FA: true, challengeToken, email: row.email });
+  }
   setSessionCookie(res, safeUser.id);
   res.json({ user: safeUser });
+});
+
+// Verify 2FA TOTP code or backup recovery code during sign-in
+app.post('/api/auth/2fa/verify', authRateLimit, (req, res) => {
+  const { challengeToken, code } = req.body || {};
+  const parsed = verifyCustomToken(challengeToken);
+  if (!parsed || parsed.purpose !== '2fa' || !parsed.uid) {
+    return res.status(401).json({ error: '2FA challenge expired. Please sign in again.' });
+  }
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(parsed.uid);
+  if (!row || !row.totp_secret) {
+    return res.status(401).json({ error: '2FA is not active for this account.' });
+  }
+  const totpOk = verifyTotpCode(row.totp_secret, code);
+  let backupUsed = false;
+  if (!totpOk) {
+    const backup = consumeBackupCode(code, row.totp_backup_codes_json);
+    if (!backup.valid) {
+      return res.status(401).json({ error: 'Invalid 6-digit authenticator or backup code.' });
+    }
+    backupUsed = true;
+    db.prepare('UPDATE users SET totp_backup_codes_json = ? WHERE id = ?').run(backup.remainingJson, row.id);
+  }
+  logAudit('user', row.id, row.id, 'login_2fa_verified', { backup_used: backupUsed });
+  const { password_hash, totp_secret, totp_pending_secret, totp_backup_codes_json, ...safeUser } = row;
+  setSessionCookie(res, safeUser.id);
+  res.json({ user: safeUser, backup_used: backupUsed });
+});
+
+// Authenticated 2FA setup / enable / disable
+app.post('/api/auth/2fa/setup', requireAuth, (req, res) => {
+  const settings = getSettings();
+  const secret = generateTotpSecret();
+  const backup = generateBackupCodes(8);
+  db.prepare('UPDATE users SET totp_pending_secret = ?, totp_backup_codes_json = ? WHERE id = ?').run(
+    secret,
+    JSON.stringify(backup.hashed),
+    req.user.id
+  );
+  const otpauthUri = buildOtpAuthUri({
+    secret,
+    email: req.user.email,
+    issuer: settings.org_name || 'MeetGov',
+  });
+  res.json({ secret, otpauthUri, backupCodes: backup.plain });
+});
+
+app.post('/api/auth/2fa/enable', requireAuth, (req, res) => {
+  const { code } = req.body || {};
+  const row = db.prepare('SELECT totp_pending_secret FROM users WHERE id = ?').get(req.user.id);
+  if (!row?.totp_pending_secret) {
+    return res.status(400).json({ error: 'Start 2FA setup first before verifying a code.' });
+  }
+  if (!verifyTotpCode(row.totp_pending_secret, code)) {
+    return res.status(400).json({ error: 'Invalid 6-digit code. Check your authenticator app time and try again.' });
+  }
+  db.prepare('UPDATE users SET totp_secret = ?, totp_pending_secret = ?, totp_enabled = 1 WHERE id = ?').run(
+    row.totp_pending_secret,
+    '',
+    req.user.id
+  );
+  logAudit('user', req.user.id, req.user.id, 'enabled_2fa', {});
+  res.json({ ok: true, totp_enabled: true });
+});
+
+app.post('/api/auth/2fa/disable', requireAuth, (req, res) => {
+  const { password, code } = req.body || {};
+  const row = db.prepare('SELECT password_hash, totp_secret FROM users WHERE id = ?').get(req.user.id);
+  const pwOk = row?.password_hash ? verifyPassword(password || '', row.password_hash).valid : false;
+  const totpOk = row?.totp_secret ? verifyTotpCode(row.totp_secret, code) : false;
+  if (!pwOk && !totpOk) {
+    return res.status(401).json({ error: 'Provide your current password or a valid 6-digit authenticator code to disable 2FA.' });
+  }
+  db.prepare("UPDATE users SET totp_secret = '', totp_pending_secret = '', totp_enabled = 0, totp_backup_codes_json = '[]' WHERE id = ?").run(req.user.id);
+  logAudit('user', req.user.id, req.user.id, 'disabled_2fa', {});
+  res.json({ ok: true, totp_enabled: false });
+});
+
+// Self-service Change Password (for signed-in users)
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { current_password = '', new_password = '' } = req.body || {};
+  if (String(new_password).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+  const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user.id);
+  if (row?.password_hash) {
+    const check = verifyPassword(current_password, row.password_hash);
+    if (!check.valid) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+  }
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(String(new_password)), req.user.id);
+  logAudit('user', req.user.id, req.user.id, 'changed_password', {});
+  res.json({ ok: true });
+});
+
+// Forgot / Reset Password (single-use hashed token, 30-min expiry)
+app.post('/api/auth/forgot-password', authRateLimit, async (req, res) => {
+  const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+  if (!cleanEmail) return res.status(400).json({ error: 'Please enter your email address.' });
+  const user = db.prepare('SELECT id, name, email FROM users WHERE LOWER(email) = LOWER(?)').get(cleanEmail);
+  const genericMsg = 'If an account with that email exists, a password reset link has been sent.';
+  if (!user) return res.json({ ok: true, message: genericMsg });
+
+  const rawToken = crypto.randomBytes(24).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  const now = new Date().toISOString();
+
+  db.prepare('INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)').run(
+    uid('rst'),
+    user.id,
+    tokenHash,
+    expiresAt,
+    now
+  );
+
+  const settings = getSettings();
+  const origin = (settings.public_app_url || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  const resetUrl = `${origin}/?reset_token=${encodeURIComponent(rawToken)}`;
+
+  if (isEmailDeliveryEnabled()) {
+    await sendEmail({
+      to: user.email,
+      subject: `Reset your ${settings.org_name || 'MeetGov'} password`,
+      text: `Hi ${user.name},\n\nClick the link below to reset your password (valid for 30 minutes):\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`,
+    });
+    return res.json({ ok: true, message: genericMsg, email_sent: true });
+  }
+
+  logAudit('user', user.id, user.id, 'requested_password_reset', { email_configured: false });
+  return res.json({
+    ok: true,
+    message: genericMsg,
+    email_sent: false,
+    ...(IS_PROD ? {} : { dev_reset_url: resetUrl }),
+  });
+});
+
+app.post('/api/auth/reset-password', authRateLimit, (req, res) => {
+  const { token, new_password } = req.body || {};
+  if (!token || String(new_password || '').length < 6) {
+    return res.status(400).json({ error: 'Valid reset token and a password of at least 6 characters are required.' });
+  }
+  const tokenHash = crypto.createHash('sha256').update(String(token)).digest('hex');
+  const row = db
+    .prepare('SELECT * FROM password_resets WHERE token_hash = ? AND used_at IS NULL')
+    .get(tokenHash);
+  if (!row || new Date(row.expires_at).getTime() < Date.now()) {
+    return res.status(400).json({ error: 'This reset link is invalid or has expired.' });
+  }
+  const now = new Date().toISOString();
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(String(new_password)), row.user_id);
+  db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(now, row.id);
+  logAudit('user', row.user_id, row.user_id, 'reset_password', {});
+  res.json({ ok: true, message: 'Password updated! You can now sign in with your new password.' });
+});
+
+// PWA Web Push Subscriptions
+app.post('/api/push/subscribe', requireAuth, (req, res) => {
+  const { endpoint, keys } = req.body || {};
+  if (!endpoint || !keys) return res.status(400).json({ error: 'Invalid push subscription payload.' });
+  db.prepare(`
+    INSERT INTO push_subscriptions (id, user_id, endpoint, keys_json, created_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, keys_json = excluded.keys_json
+  `).run(uid('push'), req.user.id, String(endpoint), JSON.stringify(keys), new Date().toISOString());
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', requireAuth, (req, res) => {
+  const { endpoint } = req.body || {};
+  if (endpoint) {
+    db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(String(endpoint), req.user.id);
+  }
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/signup', authRateLimit, (req, res) => {
@@ -795,12 +1027,32 @@ app.get('/api/bootstrap', (req, res) => {
   const settings = getSettings();
   const googleClientId = getGoogleClientId();
 
+  const msCfg = getSsoProviderConfig('microsoft');
+  const oidcCfg = getSsoProviderConfig('oidc');
+  const ssoStatus = {
+    microsoft_enabled: Boolean(msCfg?.enabled),
+    oidc_enabled: Boolean(oidcCfg?.enabled),
+    oidc_label: oidcCfg?.label || 'Company SSO',
+  };
+  const redactedSettings = {
+    ...settings,
+    google_client_id: googleClientId,
+    gemini_api_key: '',
+    turn_credential: '',
+    turn_username: '',
+    whatsapp_access_token: '',
+    microsoft_client_secret: '',
+    oidc_client_secret: '',
+    resend_api_key: '',
+  };
+
   if (users.length === 0) {
     return res.json({
       needsSetup: true,
       needsAuth: false,
       googleClientId,
-      settings: { ...settings, google_client_id: googleClientId },
+      sso: ssoStatus,
+      settings: redactedSettings,
     });
   }
   if (!req.user) {
@@ -808,7 +1060,8 @@ app.get('/api/bootstrap', (req, res) => {
       needsSetup: false,
       needsAuth: true,
       googleClientId,
-      settings: { ...settings, google_client_id: googleClientId },
+      sso: ssoStatus,
+      settings: redactedSettings,
     });
   }
   const allDepartments = db.prepare('SELECT * FROM departments ORDER BY name ASC').all();
@@ -837,19 +1090,13 @@ app.get('/api/bootstrap', (req, res) => {
 
   const publicSettings = isSuperAdmin(req.user)
     ? { ...settings, google_client_id: googleClientId }
-    : {
-        ...settings,
-        google_client_id: googleClientId,
-        gemini_api_key: '',
-        turn_credential: '',
-        turn_username: '',
-        whatsapp_access_token: '',
-      };
+    : redactedSettings;
 
   res.json({
     needsSetup: false,
     needsAuth: false,
     googleClientId,
+    sso: ssoStatus,
     currentUser: req.user,
     users: visibleUsers,
     departments,
@@ -1063,13 +1310,17 @@ app.get('/api/meetings/:id', requireAuth, (req, res) => {
   });
 });
 
-// 1-CLICK CALENDAR INVITE (.ICS) DOWNLOAD
+// 1-CLICK CALENDAR INVITE (.ICS) DOWNLOAD (includes 1-hr & 15-min VALARM reminders)
 app.get('/api/meetings/:id/calendar.ics', requireAuth, (req, res) => {
   const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(req.params.id);
   if (!m) return res.status(404).json({ error: 'Meeting not found' });
   if (!canUserAccessMeeting(req.user, m)) return res.status(403).json({ error: 'Access denied' });
-  const origin = `${req.protocol}://${req.get('host')}`;
-  const ics = buildIcsCalendar(m, origin);
+  const settings = getSettings();
+  const origin = (settings.public_app_url || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  const usersMap = getUsersMap();
+  const host = usersMap.get(m.host_id) || null;
+  const attendees = resolveMeetingRecipients(m);
+  const ics = buildIcsCalendar(m, origin, { host, attendees, method: 'PUBLISH' });
   const safeFile = m.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
   res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${safeFile}.ics"`);
@@ -1130,6 +1381,9 @@ app.post('/api/meetings', requireAuth, async (req, res) => {
     recurrence = 'None',
     hod_only = false,
     gm_hod_only = false,
+    meeting_mode = 'online',
+    location = '',
+    duration_minutes = null,
     scheduled_at,
     agenda_items,
     host_id,
@@ -1174,12 +1428,19 @@ app.post('/api/meetings', requireAuth, async (req, res) => {
   const defaultCadence =
     cadence || (finalLayer === 1 ? 'Weekly' : finalLayer === 4 ? 'Twice Monthly' : 'Monthly');
   const validRecurrence = ['None', 'Weekly', 'Twice Monthly', 'Monthly'].includes(recurrence) ? recurrence : 'None';
+  const validMode = meeting_mode === 'offline' ? 'offline' : 'online';
+  const cleanLocation = String(location || '').trim().slice(0, 200);
+  const parsedDuration =
+    duration_minutes !== null && duration_minutes !== '' && Number.isFinite(Number(duration_minutes))
+      ? Math.max(1, Math.round(Number(duration_minutes)))
+      : null;
 
   db.prepare(`
     INSERT INTO meetings (
-      id, layer, title, department_id, cadence, recurrence, hod_only, gm_hod_only, scheduled_at, status,
+      id, layer, title, department_id, cadence, recurrence, hod_only, gm_hod_only,
+      meeting_mode, location, duration_minutes, scheduled_at, status,
       agenda_published_at, agenda_items_json, host_id, coordinator_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', ?, ?, ?, ?, ?)
   `).run(
     id,
     finalLayer,
@@ -1189,6 +1450,9 @@ app.post('/api/meetings', requireAuth, async (req, res) => {
     validRecurrence,
     isHodOnly ? 1 : 0,
     isGmHodOnly ? 1 : 0,
+    validMode,
+    cleanLocation,
+    parsedDuration,
     scheduled_at,
     publish_now ? now : null,
     JSON.stringify(formattedAgenda),
@@ -1265,7 +1529,54 @@ app.post('/api/meetings', requireAuth, async (req, res) => {
     whatsapp = { configured: false, sent: 0, failed: 0, total: 0, invites: [], error: err?.message };
   }
 
-  res.status(201).json({ id, whatsapp });
+  // Automatically attach .ics calendar invite (with 1-hr & 15-min VALARM reminders) to Resend email invites
+  const settingsForCal = getSettings();
+  const baseAppUrl = (settingsForCal.public_app_url || origin).replace(/\/+$/, '');
+  const usersMapForCal = getUsersMap();
+  const hostUser = usersMapForCal.get(createdMeeting.host_id) || null;
+  const calAttendees = resolveMeetingRecipients(createdMeeting);
+  const recipientEmails = calAttendees.map((u) => u.email).filter(Boolean);
+  let calendar_email = { sent: false, reason: 'Email delivery not enabled' };
+  if (recipientEmails.length > 0) {
+    const icsContent = buildIcsCalendar(createdMeeting, baseAppUrl, {
+      host: hostUser,
+      attendees: calAttendees,
+      method: 'REQUEST',
+    });
+    const joinUrl = `${baseAppUrl}/?meeting=${encodeURIComponent(createdMeeting.id)}`;
+    const safeIcsName = `${createdMeeting.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'meeting'}.ics`;
+    const emailSubject = `Calendar Invite: ${createdMeeting.title}${validMode === 'offline' ? ' (In-Person)' : ''}`;
+    const emailBody =
+      validMode === 'offline'
+        ? `You are invited to an In-Person (Offline) meeting "${createdMeeting.title}" scheduled for ${new Date(createdMeeting.scheduled_at).toLocaleString()}.${cleanLocation ? `\nLocation: ${cleanLocation}` : ''}\nHost: ${hostUser?.name || 'Meeting Host'}\nNotes & Tasks: ${joinUrl}\n\nOpen the attached .ics calendar invite to add it to Google Calendar, Outlook, or Apple Calendar with automatic 1-hour and 15-minute reminders.`
+        : `You are invited to "${createdMeeting.title}" scheduled for ${new Date(createdMeeting.scheduled_at).toLocaleString()}.\nHost: ${hostUser?.name || 'Meeting Host'}\nJoin link: ${joinUrl}\n\nOpen the attached .ics calendar invite to add it to Google Calendar, Outlook, or Apple Calendar with automatic 1-hour and 15-minute reminders.`;
+
+    if (isEmailDeliveryEnabled()) {
+      calendar_email = await sendEmail({
+        to: recipientEmails,
+        subject: emailSubject,
+        text: emailBody,
+        attachments: [
+          {
+            filename: safeIcsName,
+            content: icsContent,
+            contentType: 'text/calendar; method=REQUEST; charset=utf-8',
+          },
+        ],
+      });
+    }
+    createNotificationEvent({
+      dedupKey: `cal-invite:${createdMeeting.id}`,
+      eventType: 'Calendar Invite',
+      meetingId: createdMeeting.id,
+      recipients: recipientEmails,
+      channel: calendar_email.sent ? 'Email + .ICS Calendar' : 'Calendar (.ICS Ready)',
+      subject: emailSubject,
+      body: emailBody,
+    });
+  }
+
+  res.status(201).json({ id, whatsapp, calendar_email });
 });
 
 app.post('/api/meetings/:id/whatsapp-invite', requireMeetingAccess, async (req, res) => {
@@ -1327,6 +1638,109 @@ app.post('/api/meetings/:id/start', requireMeetingAccess, (req, res) => {
   );
   logAudit('meeting', m.id, req.user.id, 'started_meeting', {});
   res.json({ ok: true, status: 'In Progress', started_at: now });
+});
+
+// UPDATE MEETING DETAILS / SAVED TIME & DURATION (great for offline / in-person meetings)
+app.patch('/api/meetings/:id', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
+  const canEdit =
+    req.user.id === m.host_id ||
+    req.user.id === m.coordinator_id ||
+    ['Board', 'GM', 'Coordinator', 'HOD'].includes(req.user.org_role);
+  if (!canEdit) {
+    return res.status(403).json({ error: 'Only the Host, Coordinator, or Management can edit meeting details.' });
+  }
+
+  const {
+    meeting_mode,
+    location,
+    scheduled_at,
+    started_at,
+    ended_at,
+    duration_minutes,
+    summary,
+  } = req.body || {};
+
+  const nextMode = meeting_mode === 'offline' ? 'offline' : meeting_mode === 'online' ? 'online' : m.meeting_mode || 'online';
+  const nextLocation = location !== undefined ? String(location || '').trim().slice(0, 200) : (m.location || '');
+  const nextSched = scheduled_at ? new Date(scheduled_at).toISOString() : m.scheduled_at;
+  const nextStart = started_at === null || started_at === '' ? null : started_at ? new Date(started_at).toISOString() : m.started_at;
+  const nextEnd = ended_at === null || ended_at === '' ? null : ended_at ? new Date(ended_at).toISOString() : m.ended_at;
+
+  if (nextSched === 'Invalid Date' || (nextStart && Number.isNaN(new Date(nextStart).getTime())) || (nextEnd && Number.isNaN(new Date(nextEnd).getTime()))) {
+    return res.status(400).json({ error: 'Invalid date/time value.' });
+  }
+
+  let nextDuration =
+    duration_minutes === null || duration_minutes === ''
+      ? m.duration_minutes
+      : duration_minutes !== undefined && Number.isFinite(Number(duration_minutes))
+      ? Math.max(0, Math.round(Number(duration_minutes)))
+      : m.duration_minutes;
+
+  if (
+    duration_minutes === undefined &&
+    nextStart &&
+    nextEnd
+  ) {
+    const diffMin = Math.round((new Date(nextEnd).getTime() - new Date(nextStart).getTime()) / 60000);
+    if (diffMin >= 0) nextDuration = diffMin;
+  }
+
+  const nextSummary = summary !== undefined ? (String(summary || '').trim() || null) : m.summary;
+
+  db.prepare(`
+    UPDATE meetings
+    SET meeting_mode = ?, location = ?, scheduled_at = ?, started_at = ?, ended_at = ?, duration_minutes = ?, summary = ?
+    WHERE id = ?
+  `).run(nextMode, nextLocation, nextSched, nextStart, nextEnd, nextDuration ?? null, nextSummary, m.id);
+
+  logAudit('meeting', m.id, req.user.id, 'updated_meeting_time', {
+    meeting_mode: nextMode,
+    location: nextLocation,
+    started_at: nextStart,
+    ended_at: nextEnd,
+    duration_minutes: nextDuration,
+  });
+  const updated = db.prepare('SELECT * FROM meetings WHERE id = ?').get(m.id);
+  res.json({ ok: true, meeting: updated });
+});
+
+// TOGGLE IN-PERSON ATTENDANCE (for offline / physical meetings)
+app.post('/api/meetings/:id/attendance', requireMeetingAccess, (req, res) => {
+  const m = req.meeting;
+  const canMark =
+    req.user.id === m.host_id ||
+    req.user.id === m.coordinator_id ||
+    ['Board', 'GM', 'Coordinator', 'HOD'].includes(req.user.org_role);
+  if (!canMark) {
+    return res.status(403).json({ error: 'Only the Host, Coordinator, or Management can mark attendance.' });
+  }
+  const { user_id, present = true } = req.body || {};
+  if (!user_id) return res.status(400).json({ error: 'user_id is required.' });
+  const targetUser = db.prepare('SELECT id, department_id FROM users WHERE id = ?').get(user_id);
+  if (!targetUser) return res.status(404).json({ error: 'User not found.' });
+  if (!isExecutiveRole(req.user) && m.department_id && targetUser.department_id !== m.department_id) {
+    return res.status(403).json({ error: 'Cannot mark attendance for users outside this department.' });
+  }
+
+  const existing = db
+    .prepare('SELECT id FROM meeting_attendance WHERE meeting_id = ? AND user_id = ? LIMIT 1')
+    .get(m.id, user_id);
+
+  if (!present) {
+    if (existing) db.prepare('DELETE FROM meeting_attendance WHERE id = ?').run(existing.id);
+    return res.json({ ok: true, present: false });
+  }
+
+  if (!existing) {
+    const now = new Date().toISOString();
+    const durSec = m.duration_minutes ? Math.max(0, Number(m.duration_minutes) * 60) : 0;
+    db.prepare(
+      'INSERT INTO meeting_attendance (id, meeting_id, user_id, joined_at, left_at, duration_sec) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(uid('att'), m.id, user_id, m.started_at || now, m.ended_at || null, durSec);
+  }
+  res.json({ ok: true, present: true });
 });
 
 // HOST / COORDINATOR CREATES MEETING NOTES LIVE
@@ -1493,8 +1907,15 @@ app.post('/api/meetings/:id/tasks', requireMeetingAccess, (req, res) => {
 app.post('/api/meetings/:id/end', requireMeetingAccess, (req, res) => {
   const m = req.meeting;
 
-  const { summary } = req.body || {};
+  const { summary, started_at, ended_at, duration_minutes, location } = req.body || {};
   const now = new Date().toISOString();
+  const finalStart = started_at ? new Date(started_at).toISOString() : (m.started_at || now);
+  const finalEnd = ended_at ? new Date(ended_at).toISOString() : now;
+  const computedDur =
+    duration_minutes !== undefined && duration_minutes !== null && duration_minutes !== '' && Number.isFinite(Number(duration_minutes))
+      ? Math.max(0, Math.round(Number(duration_minutes)))
+      : Math.max(0, Math.round((new Date(finalEnd).getTime() - new Date(finalStart).getTime()) / 60000));
+  const finalLocation = location !== undefined ? String(location || '').trim().slice(0, 200) : (m.location || '');
   let nextMeetingId = m.next_meeting_id || null;
 
   if (!nextMeetingId && m.recurrence && m.recurrence !== 'None') {
@@ -1510,9 +1931,10 @@ app.post('/api/meetings/:id/end', requireMeetingAccess, (req, res) => {
       }));
       db.prepare(`
         INSERT INTO meetings (
-          id, layer, title, department_id, cadence, recurrence, hod_only, gm_hod_only, scheduled_at, status,
+          id, layer, title, department_id, cadence, recurrence, hod_only, gm_hod_only,
+          meeting_mode, location, duration_minutes, scheduled_at, status,
           agenda_published_at, agenda_items_json, host_id, coordinator_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', NULL, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Scheduled', NULL, ?, ?, ?, ?)
       `).run(
         nextMeetingId,
         m.layer,
@@ -1522,6 +1944,9 @@ app.post('/api/meetings/:id/end', requireMeetingAccess, (req, res) => {
         m.recurrence,
         Number(m.hod_only) === 1 ? 1 : 0,
         Number(m.gm_hod_only) === 1 ? 1 : 0,
+        m.meeting_mode === 'offline' ? 'offline' : 'online',
+        m.location || '',
+        m.duration_minutes ?? null,
         nextIso,
         JSON.stringify(resetAgenda),
         m.host_id,
@@ -1543,20 +1968,26 @@ app.post('/api/meetings/:id/end', requireMeetingAccess, (req, res) => {
   db.prepare(`
     UPDATE meetings
     SET status = 'Ended',
-        started_at = COALESCE(started_at, ?),
+        started_at = ?,
         ended_at = ?,
+        duration_minutes = ?,
+        location = ?,
         summary = COALESCE(?, summary),
         next_meeting_id = COALESCE(?, next_meeting_id)
     WHERE id = ?
-  `).run(now, now, summary?.trim() || null, nextMeetingId, m.id);
+  `).run(finalStart, finalEnd, computedDur, finalLocation, summary?.trim() || null, nextMeetingId, m.id);
 
-  logAudit('meeting', m.id, req.user.id, 'ended_meeting', { summary: summary || '', next_meeting_id: nextMeetingId });
+  logAudit('meeting', m.id, req.user.id, 'ended_meeting', {
+    summary: summary || '',
+    next_meeting_id: nextMeetingId,
+    duration_minutes: computedDur,
+  });
   broadcastRoomEvent(m.id, { type: 'meeting-ended', summary: summary?.trim() || null, next_meeting_id: nextMeetingId });
-  res.json({ ok: true, status: 'Ended', ended_at: now, next_meeting_id: nextMeetingId });
+  res.json({ ok: true, status: 'Ended', started_at: finalStart, ended_at: finalEnd, duration_minutes: computedDur, next_meeting_id: nextMeetingId });
 });
 
-// SAVE MANUAL VIDEO CALL RECORDING UNDER MEETING (with optional live speech transcript)
-app.post('/api/meetings/:id/recordings', requireMeetingAccess, upload.single('recording'), (req, res) => {
+// SAVE MANUAL VIDEO CALL RECORDING UNDER MEETING (highly compressed + optional ffmpeg re-encode)
+app.post('/api/meetings/:id/recordings', requireMeetingAccess, upload.single('recording'), async (req, res) => {
   const m = req.meeting;
   if (!req.file) return res.status(400).json({ error: 'Recording file is required.' });
 
@@ -1565,16 +1996,34 @@ app.post('/api/meetings/:id/recordings', requireMeetingAccess, upload.single('re
   const durationSec = Math.max(0, Number(req.body.duration_sec || 0));
   const transcript = String(req.body.transcript || '').trim();
   const title = req.body.title?.trim() || `${m.title} — Recording (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
-  const filePath = `/uploads/${req.file.filename}`;
+
+  // Optionally ultra-compress on server if ffmpeg is available (keeps browser-compressed WebM otherwise)
+  const result = await compressRecordingFile(req.file.path);
+  const filePath = `/uploads/${result.filename}`;
+  const finalSize = result.sizeBytes || req.file.size || 0;
 
   db.prepare(`
     INSERT INTO meeting_recordings (id, meeting_id, recorded_by_id, title, file_path, duration_sec, size_bytes, transcript, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(id, m.id, req.user.id, title, filePath, durationSec, req.file.size || 0, transcript, now);
+  `).run(id, m.id, req.user.id, title, filePath, durationSec, finalSize, transcript, now);
 
-  logAudit('meeting', m.id, req.user.id, 'saved_recording', { recording_id: id, duration_sec: durationSec });
+  logAudit('meeting', m.id, req.user.id, 'saved_recording', {
+    recording_id: id,
+    duration_sec: durationSec,
+    size_bytes: finalSize,
+    server_compressed: result.serverCompressed,
+  });
   broadcastRoomEvent(m.id, { type: 'meeting-sync', area: 'recordings' });
-  res.status(201).json({ id, title, file_path: filePath, duration_sec: durationSec, size_bytes: req.file.size || 0, transcript, created_at: now });
+  res.status(201).json({
+    id,
+    title,
+    file_path: filePath,
+    duration_sec: durationSec,
+    size_bytes: finalSize,
+    server_compressed: result.serverCompressed,
+    transcript,
+    created_at: now,
+  });
 });
 
 // AI RECORDING TRANSCRIPTION & SUMMARY -> AUTO-GENERATE NOTES & SUGGESTED TASKS
@@ -2459,6 +2908,20 @@ app.patch('/api/settings', requireSuperAdmin, (req, res) => {
     whatsapp_access_token,
     whatsapp_default_country_code,
     public_app_url,
+    microsoft_enabled,
+    microsoft_tenant_id,
+    microsoft_client_id,
+    microsoft_client_secret,
+    microsoft_allowed_domain,
+    oidc_enabled,
+    oidc_label,
+    oidc_issuer,
+    oidc_client_id,
+    oidc_client_secret,
+    oidc_allowed_domain,
+    email_enabled,
+    email_from,
+    resend_api_key,
     kpi_on_time_target,
     kpi_overdue_target,
     kpi_avg_days_overdue_target,
@@ -2483,6 +2946,20 @@ app.patch('/api/settings', requireSuperAdmin, (req, res) => {
         whatsapp_access_token = ?,
         whatsapp_default_country_code = ?,
         public_app_url = ?,
+        microsoft_enabled = ?,
+        microsoft_tenant_id = ?,
+        microsoft_client_id = ?,
+        microsoft_client_secret = ?,
+        microsoft_allowed_domain = ?,
+        oidc_enabled = ?,
+        oidc_label = ?,
+        oidc_issuer = ?,
+        oidc_client_id = ?,
+        oidc_client_secret = ?,
+        oidc_allowed_domain = ?,
+        email_enabled = ?,
+        email_from = ?,
+        resend_api_key = ?,
         kpi_on_time_target = ?,
         kpi_overdue_target = ?,
         kpi_avg_days_overdue_target = ?,
@@ -2507,6 +2984,20 @@ app.patch('/api/settings', requireSuperAdmin, (req, res) => {
       ? String(whatsapp_default_country_code).replace(/\D/g, '') || '91'
       : s.whatsapp_default_country_code || '91',
     public_app_url !== undefined ? String(public_app_url).trim().replace(/\/+$/, '') : s.public_app_url || '',
+    microsoft_enabled !== undefined ? (microsoft_enabled ? 1 : 0) : Number(s.microsoft_enabled || 0),
+    microsoft_tenant_id !== undefined ? String(microsoft_tenant_id).trim() || 'common' : s.microsoft_tenant_id || 'common',
+    microsoft_client_id !== undefined ? String(microsoft_client_id).trim() : s.microsoft_client_id || '',
+    microsoft_client_secret !== undefined ? String(microsoft_client_secret).trim() : s.microsoft_client_secret || '',
+    microsoft_allowed_domain !== undefined ? String(microsoft_allowed_domain).trim().toLowerCase() : s.microsoft_allowed_domain || '',
+    oidc_enabled !== undefined ? (oidc_enabled ? 1 : 0) : Number(s.oidc_enabled || 0),
+    oidc_label !== undefined ? String(oidc_label).trim() || 'Company SSO' : s.oidc_label || 'Company SSO',
+    oidc_issuer !== undefined ? String(oidc_issuer).trim().replace(/\/+$/, '') : s.oidc_issuer || '',
+    oidc_client_id !== undefined ? String(oidc_client_id).trim() : s.oidc_client_id || '',
+    oidc_client_secret !== undefined ? String(oidc_client_secret).trim() : s.oidc_client_secret || '',
+    oidc_allowed_domain !== undefined ? String(oidc_allowed_domain).trim().toLowerCase() : s.oidc_allowed_domain || '',
+    email_enabled !== undefined ? (email_enabled ? 1 : 0) : Number(s.email_enabled || 0),
+    email_from !== undefined ? String(email_from).trim() || 'MeetGov <onboarding@resend.dev>' : s.email_from || 'MeetGov <onboarding@resend.dev>',
+    resend_api_key !== undefined ? String(resend_api_key).trim() : s.resend_api_key || '',
     Number(kpi_on_time_target ?? s.kpi_on_time_target),
     Number(kpi_overdue_target ?? s.kpi_overdue_target),
     Number(kpi_avg_days_overdue_target ?? s.kpi_avg_days_overdue_target),
@@ -2515,6 +3006,34 @@ app.patch('/api/settings', requireSuperAdmin, (req, res) => {
   );
 
   res.json({ settings: getSettings() });
+});
+
+// GM Test Email & Database Backup Controls
+app.post('/api/settings/test-email', requireSuperAdmin, async (req, res) => {
+  const to = req.body?.to || req.user.email;
+  const result = await sendEmail({
+    to,
+    subject: 'MeetGov Email Delivery Test',
+    text: 'This confirms real email delivery (Resend) is working properly in your MeetGov workspace.',
+  });
+  if (!result.sent) {
+    return res.status(400).json({ error: result.reason || 'Failed to send test email.' });
+  }
+  res.json({ ok: true, id: result.id, to });
+});
+
+app.get('/api/admin/backups', requireSuperAdmin, (_req, res) => {
+  res.json({ backups: listDatabaseBackups() });
+});
+
+app.post('/api/admin/backup', requireSuperAdmin, (req, res) => {
+  try {
+    const backup = createDatabaseBackup({ keepLast: 7 });
+    logAudit('system', backup.name, req.user.id, 'created_db_backup', backup);
+    res.status(201).json({ backup, backups: listDatabaseBackups() });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Backup failed.' });
+  }
 });
 
 // Serve built frontend in production if dist/ exists (long-cache hashed assets, revalidate index.html)
